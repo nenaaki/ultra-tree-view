@@ -103,3 +103,7 @@ Ctrl なしで別の親へ落とすと、**いまの親はすべて外れます*
 | `src/motion.rs` | アニメーション |
 | `src/view.rs` | GPUI のビュー |
 | `examples/basic.rs` | デモ |
+
+## ライセンス
+
+MIT — [LICENSE](LICENSE) を参照。

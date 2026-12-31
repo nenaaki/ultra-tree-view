@@ -3,6 +3,7 @@ name = "ultra-tree-view"
 version = "0.1.0"
 edition = "2024"
 description = "親も子も複数持てる、順序つきのツリーを表示する Windows 用の GPUI ライブラリ"
+license = "MIT"
 publish = false
 
 [dependencies]
