@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use gpui::{SpringConfig, SpringState};
 
-use crate::layout::Vec2;
+use crate::layout::{Rect, Vec2};
 use crate::tree::NodeId;
 
 /// 0.3 秒ほどで落ち着く、臨界減衰のばね
@@ -51,12 +51,6 @@ impl Moving {
         SPRING.is_settled(self.x, self.target.x, EPSILON)
             && SPRING.is_settled(self.y, self.target.y, EPSILON)
     }
-
-    fn shift(&mut self, delta: Vec2) {
-        self.x.position += delta.x;
-        self.y.position += delta.y;
-        self.target = self.target + delta;
-    }
 }
 
 type Edge = (NodeId, NodeId);
@@ -67,6 +61,10 @@ pub(crate) struct Motion {
     nodes: HashMap<NodeId, Moving>,
     /// 段をまたぐ線の、途中の通り道
     bends: HashMap<Edge, Vec<Moving>>,
+    /// 枠の、左上と右下
+    frames: HashMap<NodeId, [Moving; 2]>,
+    /// 止まっていないものがあるかもしれない
+    active: bool,
     last: Option<Instant>,
 }
 
@@ -77,6 +75,7 @@ impl Motion {
         targets: &HashMap<NodeId, Vec2>,
         appear: impl Fn(NodeId) -> Option<NodeId>,
     ) {
+        self.active = true;
         let old = std::mem::take(&mut self.nodes);
         for (&id, &target) in targets {
             let moving = match old.get(&id) {
@@ -106,6 +105,49 @@ impl Motion {
         }
     }
 
+    /// 枠の行き先を決める。新しい枠は `appear` の返す所（なければ行き先）から広がる
+    pub fn aim_frames(
+        &mut self,
+        targets: &[(NodeId, Rect)],
+        appear: impl Fn(&Self, NodeId) -> Option<Rect>,
+    ) {
+        self.active = true;
+        let mut frames = HashMap::new();
+        for (id, rect) in targets {
+            let corners = [rect.origin, rect.end()];
+            let moving = match self.frames.get(id) {
+                Some([a, b]) => [
+                    Moving {
+                        target: corners[0],
+                        ..*a
+                    },
+                    Moving {
+                        target: corners[1],
+                        ..*b
+                    },
+                ],
+                None => {
+                    let from = appear(self, *id).unwrap_or(*rect);
+                    [
+                        Moving::at(from.origin, corners[0]),
+                        Moving::at(from.end(), corners[1]),
+                    ]
+                }
+            };
+            frames.insert(*id, moving);
+        }
+        self.frames = frames;
+    }
+
+    pub fn frame(&self, id: NodeId) -> Option<Rect> {
+        let [origin, end] = self.frames.get(&id)?;
+        let origin = origin.position();
+        Some(Rect {
+            origin,
+            size: end.position() - origin,
+        })
+    }
+
     pub fn node(&self, id: NodeId) -> Option<Vec2> {
         self.nodes.get(&id).map(Moving::position)
     }
@@ -122,24 +164,24 @@ impl Motion {
     pub fn put(&mut self, id: NodeId, position: Vec2) {
         if let Some(moving) = self.nodes.get_mut(&id) {
             *moving = Moving::at(position, moving.target);
+            self.active = true;
         }
     }
 
     /// 行き先を変えずに、いまの位置だけをずらす
     pub fn displace(&mut self, delta: Vec2) {
+        self.active = true;
         self.all().for_each(|moving| {
             moving.x.position += delta.x;
             moving.y.position += delta.y;
         });
     }
 
-    /// 動きを保ったまま、全体をずらす
-    pub fn shift(&mut self, delta: Vec2) {
-        self.all().for_each(|moving| moving.shift(delta));
-    }
-
     /// `now` まで進める。まだ動いていれば `true`
     pub fn step(&mut self, now: Instant) -> bool {
+        if !self.active {
+            return false;
+        }
         let seconds = self
             .last
             .map_or(0., |last| now.saturating_duration_since(last).as_secs_f32());
@@ -147,6 +189,7 @@ impl Motion {
         let moving = self.all().any(|moving| !moving.settled());
         // 止まっている間の時間は、次に動き出すときに数えない
         self.last = moving.then_some(now);
+        self.active = moving;
         moving
     }
 
@@ -154,6 +197,7 @@ impl Motion {
         self.nodes
             .values_mut()
             .chain(self.bends.values_mut().flatten())
+            .chain(self.frames.values_mut().flatten())
     }
 }
 

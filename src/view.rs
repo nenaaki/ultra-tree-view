@@ -10,11 +10,11 @@ use gpui::{
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyDownEvent,
     LayoutId, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathBuilder, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, TextAlign, Window,
-    div, point, prelude::*, px, quad, relative, rgb, rgba, size, transparent_black,
+    div, fill, point, prelude::*, px, quad, relative, rgb, rgba, size, transparent_black,
 };
 
 use crate::drop::{DropTarget, Hint, drop_target};
-use crate::layout::{EdgePath, Layout, LayoutOptions, Rect, Vec2, layout};
+use crate::layout::{EdgePath, Layout, LayoutOptions, Rect, Vec2, layout_framed};
 use crate::motion::Motion;
 use crate::tree::{DropMode, NodeId, Placement, Tree};
 
@@ -22,8 +22,10 @@ use crate::tree::{DropMode, NodeId, Placement, Tree};
 const DRAG_START: f32 = 4.;
 /// 動かしても、ツリーがこれだけは画面に残る
 const KEEP_VISIBLE: f32 = 48.;
-/// 参考の線を、1 度にまとめて描く数
-const REFERENCE_BATCH: usize = 64;
+/// 画面でこれより小さい曲線は、直線で描く
+const SMOOTH: f32 = 12.;
+/// 見た目の同じ線を、1 度にまとめて描く数
+const BATCH: usize = 64;
 /// 循環の矢印の大きさ
 const CYCLE_ARROW: f32 = 9.;
 /// 強調する線があるとき、ほかの線はこの濃さにする
@@ -31,6 +33,14 @@ const DIMMED: f32 = 0.2;
 /// 線に添える文字の大きさと、行の高さ
 const LABEL_SIZE: Pixels = px(12.);
 const LABEL_HEIGHT: Pixels = px(16.);
+/// 拡大率の範囲
+const MIN_ZOOM: f32 = 0.02;
+const MAX_ZOOM: f32 = 3.;
+/// ホイールで 1 ピクセル動かしたときの、拡大率の変わる割合
+const ZOOM_SPEED: f32 = 0.003;
+/// 縮めたときの、枠の見出しと、線に添える文字の、いちばん小さい倍率
+const HEADER_ZOOM: f32 = 0.6;
+const LABEL_ZOOM: f32 = 0.6;
 /// ホイール 1 行分の移動
 const WHEEL_LINE: Pixels = px(20.);
 
@@ -72,6 +82,10 @@ pub struct TreeStyle {
     pub accent: Hsla,
     /// ツリーの周りの余白
     pub padding: Pixels,
+    /// 枠の背景。枠の線の色は [`TreeView::set_frame_colors`] で決め、なければ `edge_color`
+    pub frame_background: Hsla,
+    /// 拡大率がこれより小さいときは、ノードの中身を描かず、色の四角にする
+    pub plain_zoom: f32,
 }
 
 impl Default for TreeStyle {
@@ -86,6 +100,8 @@ impl Default for TreeStyle {
             label_background: rgb(0x1e1f22).into(),
             accent: rgb(0x00a8fc).into(),
             padding: px(32.),
+            frame_background: rgba(0xffffff08).into(),
+            plain_zoom: 0.4,
         }
     }
 }
@@ -99,6 +115,9 @@ pub struct EdgeLook {
     pub dashed: bool,
     /// 線の途中に添える、短い文字
     pub label: Option<SharedString>,
+    /// 子のほうが図の先頭の側にあるとき（[`EdgePath::reversed`]）の見た目。
+    /// `None` なら、実線と破線を入れ替える
+    pub reversed: Option<Box<EdgeLook>>,
 }
 
 /// ノードを描くときに渡すもの
@@ -109,6 +128,10 @@ pub struct NodeState<'a, T> {
     pub dragging: bool,
     /// いま落とすと、このノードの子になる
     pub drop_parent: bool,
+    /// 中身のある枠の見出しになっている
+    pub is_frame: bool,
+    /// 拡大率。`rem` で決めた大きさ（`text_sm` や `p_2` など）には、もう掛かっている
+    pub zoom: f32,
 }
 
 /// ビューから知らせること
@@ -124,12 +147,17 @@ pub enum TreeEvent {
 }
 
 type RenderNode<T> = Rc<dyn Fn(NodeState<'_, T>, &mut Window, &mut App) -> AnyElement>;
+type PlainColor<T> = Box<dyn Fn(&T) -> Hsla>;
 
 /// 次に配置したとき、どこを見せるか
 #[derive(Debug, Clone, Copy)]
 enum Show {
     Start,
     Node(NodeId),
+    /// 画面でのノードの位置を変えない
+    Still(NodeId),
+    /// 全体が収まるように縮める
+    Fit,
 }
 
 /// マウスを押している間の状態
@@ -159,6 +187,7 @@ enum Gesture {
 /// - ノードを指す: つながる線だけを濃く見せる
 /// - Esc: ドラッグをやめる
 /// - 何もない所をドラッグ・ホイール: 表示する場所を動かす
+/// - Ctrl を押しながらホイール: 拡大・縮小する
 pub struct TreeView<T: 'static> {
     tree: Tree<T>,
     render_node: RenderNode<T>,
@@ -168,6 +197,10 @@ pub struct TreeView<T: 'static> {
     draggable: bool,
     references: Vec<(NodeId, NodeId)>,
     looks: HashMap<(NodeId, NodeId), EdgeLook>,
+    /// ノードから、それを入れる枠
+    homes: HashMap<NodeId, NodeId>,
+    frame_colors: HashMap<NodeId, Hsla>,
+    plain_color: Option<PlainColor<T>>,
     focus: FocusHandle,
 
     layout: Layout,
@@ -177,12 +210,16 @@ pub struct TreeView<T: 'static> {
     motion: Motion,
     animating: bool,
     bounds: Bounds<Pixels>,
-    /// 利用者が動かした量
+    /// 利用者が動かした量（画面のピクセル）
     pan: Vec2,
+    zoom: f32,
+    /// 縮めても読めるように、大きめに描いた枠の見出し
+    headers: Vec<(NodeId, Bounds<Pixels>)>,
     show: Option<Show>,
     /// 次に現れるノードの出どころ
     emerge: Option<NodeId>,
     hovered: Option<NodeId>,
+    highlighted: Option<NodeId>,
     gesture: Gesture,
 }
 
@@ -211,6 +248,9 @@ impl<T: 'static> TreeView<T> {
             draggable: true,
             references: Vec::new(),
             looks: HashMap::new(),
+            homes: HashMap::new(),
+            frame_colors: HashMap::new(),
+            plain_color: None,
             focus: cx.focus_handle(),
             layout: Layout::default(),
             sizes: HashMap::new(),
@@ -219,9 +259,12 @@ impl<T: 'static> TreeView<T> {
             animating: false,
             bounds: Bounds::default(),
             pan: Vec2::default(),
+            zoom: 1.,
+            headers: Vec::new(),
             show: None,
             emerge: None,
             hovered: None,
+            highlighted: None,
             gesture: Gesture::Idle,
         }
     }
@@ -241,7 +284,13 @@ impl<T: 'static> TreeView<T> {
         self
     }
 
-    /// ノードをドラッグで置き直せるか（既定は `true`）。
+    /// 縮めて中身を描かないとき（[`TreeStyle::plain_zoom`]）の、ノードの色
+    pub fn plain_color(mut self, color: impl Fn(&T) -> Hsla + 'static) -> Self {
+        self.plain_color = Some(Box::new(color));
+        self
+    }
+
+    /// ノードをドラッグで置き直せるか（既定は `true`）。枠があるときは置き直せない。
     /// `false` なら、ノードの上をドラッグしても、表示する場所が動く
     pub fn draggable(mut self, draggable: bool) -> Self {
         self.draggable = draggable;
@@ -252,6 +301,28 @@ impl<T: 'static> TreeView<T> {
     /// ツリーにないノードへの線は描かないので、`update_tree` で一部だけを出すときも渡し直さなくてよい
     pub fn set_references(&mut self, references: Vec<(NodeId, NodeId)>, cx: &mut Context<Self>) {
         self.references = references;
+        cx.notify();
+    }
+
+    /// ノードを枠に入れる。`homes` は、ノードから、それを入れる枠への対応で、前に決めたものは消える。
+    /// 枠もツリーのノードで、入れ子にできる。枠のノードは見出しになり、中身は枠から広がって現れる。
+    /// 枠と、その中身の間の線は描かない
+    pub fn set_frames(&mut self, homes: HashMap<NodeId, NodeId>, cx: &mut Context<Self>) {
+        self.homes = homes;
+        self.dirty = true;
+        self.gesture = Gesture::Idle;
+        cx.notify();
+    }
+
+    /// 枠の線の色を決める
+    pub fn set_frame_colors(&mut self, colors: HashMap<NodeId, Hsla>, cx: &mut Context<Self>) {
+        self.frame_colors = colors;
+        cx.notify();
+    }
+
+    /// どのノードも指していないとき、このノード（枠なら、その中身も）につながる線を濃く見せる
+    pub fn highlight(&mut self, id: Option<NodeId>, cx: &mut Context<Self>) {
+        self.highlighted = id;
         cx.notify();
     }
 
@@ -299,6 +370,7 @@ impl<T: 'static> TreeView<T> {
 
     pub fn set_sizing(&mut self, sizing: NodeSizing, cx: &mut Context<Self>) {
         self.sizing = sizing;
+        self.dirty = true;
         cx.notify();
     }
 
@@ -331,6 +403,28 @@ impl<T: 'static> TreeView<T> {
         cx.notify();
     }
 
+    /// 次の配置で、画面でのノードの位置を変えない。枠を開閉するとき、押したものが動かないようにする
+    pub fn keep_still(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        self.show = Some(Show::Still(id));
+        cx.notify();
+    }
+
+    /// 全体が収まるように縮める（拡大はしない）
+    pub fn zoom_to_fit(&mut self, cx: &mut Context<Self>) {
+        self.show = Some(Show::Fit);
+        cx.notify();
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// ビューの真ん中を動かさずに、拡大率を変える（1 が元の大きさ）
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.zoom_at(zoom, self.bounds.center());
+        cx.notify();
+    }
+
     /// 表示する場所を、最初の位置に戻す
     pub fn reset_pan(&mut self, cx: &mut Context<Self>) {
         self.show = Some(Show::Start);
@@ -339,129 +433,208 @@ impl<T: 'static> TreeView<T> {
 
     /// 配置の (0, 0) を置く、ビューの中の位置（`pan` は含まない）。
     /// 並びの向きは真ん中に、段の向きは端にそろえる。並びの向きに収まらないときは、先頭から見せる
-    fn base(&self, viewport: Size<Pixels>) -> Vec2 {
-        let direction = self.options.direction;
-        let viewport = direction.swap(Vec2::new(viewport.width.into(), viewport.height.into()));
-        let content = direction.swap(self.layout.size);
+    fn base(&self) -> Vec2 {
+        let (direction, padding) = (self.options.direction, f32::from(self.style.padding));
+        let content = direction.swap(self.content());
+        let viewport = direction.swap(self.viewport());
         direction.swap(Vec2::new(
-            ((viewport.x - content.x) / 2.).max(self.style.padding.into()),
-            self.style.padding.into(),
+            ((viewport.x - content.x) / 2.).max(padding),
+            padding,
         ))
     }
 
-    /// ビューの中の位置を、ウィンドウの座標にする
+    fn viewport(&self) -> Vec2 {
+        Vec2::new(
+            self.bounds.size.width.into(),
+            self.bounds.size.height.into(),
+        )
+    }
+
+    /// 画面での、図の大きさ
+    fn content(&self) -> Vec2 {
+        scaled(self.layout.size, self.zoom)
+    }
+
+    /// 配置の位置を、ウィンドウの座標にする
     fn to_window(&self, v: Vec2) -> Point<Pixels> {
-        self.bounds.origin + point(px(v.x + self.pan.x), px(v.y + self.pan.y))
+        let v = scaled(v, self.zoom) + self.base() + self.pan;
+        self.bounds.origin + point(px(v.x), px(v.y))
     }
 
     fn to_bounds(&self, rect: Rect) -> Bounds<Pixels> {
+        let size = scaled(rect.size, self.zoom);
         Bounds {
             origin: self.to_window(rect.origin),
-            size: size(px(rect.size.x), px(rect.size.y)),
+            size: gpui::size(px(size.x), px(size.y)),
         }
     }
 
     fn to_view(&self, p: Point<Pixels>) -> Vec2 {
         let p = p - self.bounds.origin;
-        Vec2::new(p.x.into(), p.y.into()) - self.pan
+        let p = Vec2::new(p.x.into(), p.y.into()) - self.base() - self.pan;
+        scaled(p, 1. / self.zoom)
     }
 
-    /// 描く直前に、測った大きさをもとに配置し直し、動きを進める
-    fn arrange(&mut self, sizes: HashMap<NodeId, Vec2>, bounds: Bounds<Pixels>, now: Instant) {
+    /// 描く直前に、ノードの大きさをもとに配置し直し、動きを進める。`sizes` は、変わらなければ `None`
+    fn arrange(
+        &mut self,
+        sizes: Option<HashMap<NodeId, Vec2>>,
+        bounds: Bounds<Pixels>,
+        now: Instant,
+    ) {
         let first = self.sizes.is_empty();
-        let resized = bounds.size != self.bounds.size;
-        if resized && !first {
-            // ウィンドウの大きさが変わっただけのときは、ついてくるように見せず、すぐに合わせる
-            let delta = self.base(bounds.size) - self.base(self.bounds.size);
-            self.motion.shift(delta);
-        }
         self.bounds = bounds;
+        let old_offset = self.base() + self.pan;
 
-        if self.dirty || sizes != self.sizes {
-            self.layout = layout(&self.tree, |id| sizes[&id], &self.options);
-            self.sizes = sizes;
-            self.dirty = false;
-            let base = self.base(bounds.size);
-            let targets = self
-                .layout
-                .nodes
-                .iter()
-                .map(|(id, rect)| (*id, rect.center() + base))
-                .collect();
-            let (tree, emerge) = (&self.tree, self.emerge.take());
-            self.motion.aim_nodes(&targets, |id| {
-                emerge.or_else(|| tree.parents(id).first().copied())
-            });
-            // 両端はノードについていくので、途中だけを動かす
-            let bends = self.layout.edges.iter().map(|edge| {
-                let inner = &edge.points[2..edge.points.len() - 2];
-                (
-                    (edge.parent, edge.child),
-                    inner.iter().map(|p| *p + base).collect(),
-                )
-            });
-            self.motion.aim_bends(bends.collect());
-        }
-        let old_pan = self.pan;
+        let sizes = sizes.filter(|sizes| self.dirty || *sizes != self.sizes);
+        let changed = sizes.is_some();
+        let old_sizes = match sizes {
+            Some(sizes) => {
+                self.layout =
+                    layout_framed(&self.tree, &self.homes, |id| sizes[&id], &self.options);
+                self.dirty = false;
+                std::mem::replace(&mut self.sizes, sizes)
+            }
+            None => HashMap::new(),
+        };
         let show = self.show.take();
-        if let Some(Show::Start) = show {
-            self.pan = Vec2::default();
-        }
-        if let Some(Show::Node(id)) = show
-            && let Some(rect) = self.layout.nodes.get(&id)
-        {
-            let base = self.base(bounds.size);
-            let center = rect.center() + base;
-            let padding = f32::from(self.style.padding);
-            // 真ん中に寄せるが、ツリーの外の余白が余計に見えるほどは動かさない
-            let pan = |center: f32, base: f32, content: f32, viewport: Pixels| {
-                let viewport = f32::from(viewport);
-                let (low, high) = (viewport - padding - base - content, padding - base);
-                if low < high {
-                    (viewport / 2. - center).clamp(low, high)
-                } else {
-                    0.
-                }
-            };
-            let content = self.layout.size;
-            self.pan = Vec2::new(
-                pan(center.x, base.x, content.x, bounds.size.width),
-                pan(center.y, base.y, content.y, bounds.size.height),
-            );
+        let kept = matches!(show, None | Some(Show::Fit));
+        if let Some(show) = show {
+            self.show(show, old_offset);
         }
         self.clamp_pan();
-        if show.is_some() && !first {
+        if !first && (changed || !kept) && !matches!(show, Some(Show::Fit)) {
             // 見える位置を保ち、そこから新しい位置へ動かす
-            self.motion.displace(old_pan - self.pan);
+            let moved = old_offset - self.base() - self.pan;
+            self.motion.displace(scaled(moved, 1. / self.zoom));
+        }
+        if changed {
+            self.aim(&old_sizes);
         }
         self.animating = self.motion.step(now);
     }
 
+    fn show(&mut self, show: Show, old_offset: Vec2) {
+        let target = |view: &Self, id| {
+            let rect: &Rect = view.layout.nodes.get(&id)?;
+            Some(scaled(rect.center(), view.zoom))
+        };
+        match show {
+            Show::Start => self.pan = Vec2::default(),
+            Show::Fit => {
+                let room = |viewport: f32, content: f32| {
+                    (viewport - f32::from(self.style.padding) * 2.) / content.max(1.)
+                };
+                let (viewport, content) = (self.viewport(), self.layout.size);
+                let zoom = room(viewport.x, content.x).min(room(viewport.y, content.y));
+                self.zoom = zoom.clamp(MIN_ZOOM, 1.);
+                self.pan = Vec2::default();
+            }
+            Show::Still(id) => {
+                if let (Some(center), Some(old)) = (target(self, id), self.motion.node(id)) {
+                    self.pan = scaled(old, self.zoom) + old_offset - self.base() - center;
+                }
+            }
+            Show::Node(id) => {
+                let Some(center) = target(self, id) else {
+                    return;
+                };
+                let padding = f32::from(self.style.padding);
+                // 真ん中に寄せるが、ツリーの外の余白が余計に見えるほどは動かさない
+                let pan = |center: f32, base: f32, content: f32, viewport: f32| {
+                    let (low, high) = (viewport - padding - base - content, padding - base);
+                    if low < high {
+                        (viewport / 2. - base - center).clamp(low, high)
+                    } else {
+                        0.
+                    }
+                };
+                let (base, content, viewport) = (self.base(), self.content(), self.viewport());
+                self.pan = Vec2::new(
+                    pan(center.x, base.x, content.x, viewport.x),
+                    pan(center.y, base.y, content.y, viewport.y),
+                );
+            }
+        }
+    }
+
+    /// 新しい配置を、動きの行き先にする。`old` は、前からあるノードの大きさ
+    fn aim(&mut self, old: &HashMap<NodeId, Vec2>) {
+        // 新しいノードは、前からある外側の枠か、親から現れる
+        let outer = |id: NodeId| {
+            let mut frame = self.homes.get(&id);
+            for _ in 0..self.homes.len() {
+                match frame {
+                    Some(id) if !old.contains_key(id) => frame = self.homes.get(id),
+                    _ => break,
+                }
+            }
+            frame.copied()
+        };
+        let frames = &self.layout.frames;
+        self.motion.aim_frames(frames, |motion, id| {
+            let from = if old.contains_key(&id) {
+                id
+            } else {
+                outer(id)?
+            };
+            Some(Rect::from_center(motion.node(from)?, *old.get(&from)?))
+        });
+        let nodes = self.layout.nodes.iter();
+        let targets = nodes.map(|(id, rect)| (*id, rect.center())).collect();
+        let (tree, emerge) = (&self.tree, self.emerge.take());
+        self.motion.aim_nodes(&targets, |id| {
+            emerge
+                .or_else(|| outer(id))
+                .or_else(|| tree.parents(id).first().copied())
+        });
+        // 両端はノードについていくので、途中だけを動かす
+        let bends = self.layout.edges.iter().map(|edge| {
+            let inner = &edge.points[2..edge.points.len() - 2];
+            ((edge.parent, edge.child), inner.to_vec())
+        });
+        self.motion.aim_bends(bends.collect());
+    }
+
     fn clamp_pan(&mut self) {
-        let base = self.base(self.bounds.size);
-        let clamp = |pan: f32, base: f32, content: f32, viewport: Pixels| {
+        let clamp = |pan: f32, base: f32, content: f32, viewport: f32| {
             let low = KEEP_VISIBLE - base - content;
-            let high = f32::from(viewport) - KEEP_VISIBLE - base;
+            let high = viewport - KEEP_VISIBLE - base;
             pan.clamp(low.min(0.), high.max(0.))
         };
-        let (content, viewport) = (self.layout.size, self.bounds.size);
+        let (base, content, viewport) = (self.base(), self.content(), self.viewport());
         self.pan = Vec2::new(
-            clamp(self.pan.x, base.x, content.x, viewport.width),
-            clamp(self.pan.y, base.y, content.y, viewport.height),
+            clamp(self.pan.x, base.x, content.x, viewport.x),
+            clamp(self.pan.y, base.y, content.y, viewport.y),
         );
+    }
+
+    /// `at`（ウィンドウの座標）に見えているものを動かさずに、拡大率を変える
+    fn zoom_at(&mut self, zoom: f32, at: Point<Pixels>) {
+        let fixed = self.to_view(at);
+        self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let moved = at - self.to_window(fixed);
+        self.pan = self.pan + Vec2::new(moved.x.into(), moved.y.into());
+        self.clamp_pan();
+        self.refresh_target();
     }
 
     /// いまの線の形（ビューの中の位置）。両端は、動いている途中のノードにつける
     fn edge_points(&self, edge: &EdgePath) -> Option<Vec<Vec2>> {
         let offset = |id: NodeId| Some(self.motion.node(id)? - self.layout.nodes[&id].center());
         let (parent, child) = (offset(edge.parent)?, offset(edge.child)?);
+        let (first, last) = if edge.reversed {
+            (child, parent)
+        } else {
+            (parent, child)
+        };
         let (start, end) = (&edge.points[..2], &edge.points[edge.points.len() - 2..]);
         Some(
             start
                 .iter()
-                .map(|p| *p + parent)
+                .map(|p| *p + first)
                 .chain(self.motion.bends(edge.parent, edge.child))
-                .chain(end.iter().map(|p| *p + child))
+                .chain(end.iter().map(|p| *p + last))
                 .collect(),
         )
     }
@@ -496,6 +669,11 @@ impl<T: 'static> TreeView<T> {
         )
     }
 
+    /// 縮めたときの線の太さ。見えなくなるほどは細くしない
+    fn stroke(&self, width: Pixels) -> Pixels {
+        width * self.zoom.clamp(0.4, 1.)
+    }
+
     /// 線の一部でも、ビューの中に見えそうか
     fn in_sight(&self, points: &[Vec2]) -> bool {
         let range = |pick: fn(&Vec2) -> f32| {
@@ -515,6 +693,10 @@ impl<T: 'static> TreeView<T> {
     }
 
     fn node_at(&self, position: Point<Pixels>) -> Option<NodeId> {
+        let header = |(_, bounds): &&(NodeId, Bounds<Pixels>)| bounds.contains(&position);
+        if let Some((id, _)) = self.headers.iter().find(header) {
+            return Some(*id);
+        }
         // 重なっているときは、後から描いた（上に見える）ほう
         self.tree.ids().filter(|id| self.hit(*id, position)).last()
     }
@@ -524,18 +706,78 @@ impl<T: 'static> TreeView<T> {
             .is_some_and(|bounds| bounds.contains(&position))
     }
 
-    /// 指しているノードに、つながる線があれば、そのノード
+    /// 濃く見せる線の、つながる先。指しているノードに線がなければ、`highlighted` を使う
     fn emphasized(&self) -> Option<NodeId> {
-        self.hovered.filter(|id| {
-            let mut links = self.tree.cycle_links().iter().chain(&self.references);
-            !self.tree.parents(*id).is_empty()
-                || !self.tree.children(*id).is_empty()
-                || links.any(|(a, b)| a == id || b == id)
-        })
+        let linked = |id: &NodeId| {
+            let edges = self
+                .layout
+                .edges
+                .iter()
+                .map(|edge| (edge.parent, edge.child));
+            let others = self.tree.cycle_links().iter().chain(&self.references);
+            edges
+                .chain(others.copied())
+                .any(|(a, b)| self.within(a, *id) || self.within(b, *id))
+        };
+        let hovered = self.hovered.filter(linked);
+        hovered.or_else(|| self.highlighted.filter(linked))
+    }
+
+    /// 縮めても読める大きさの、枠の見出し。外側の枠を優先し、重なるものは出さない
+    fn big_headers(&self) -> Vec<(NodeId, Bounds<Pixels>)> {
+        let mut headers: Vec<(NodeId, Bounds<Pixels>)> = Vec::new();
+        if self.zoom >= HEADER_ZOOM {
+            return headers;
+        }
+        for (id, _) in &self.layout.frames {
+            let (Some(rect), Some(size)) = (self.motion.frame(*id), self.sizes.get(id)) else {
+                continue;
+            };
+            let frame = self.to_bounds(rect);
+            let size = scaled(*size, HEADER_ZOOM);
+            let header = Bounds {
+                origin: frame.origin,
+                size: gpui::size(px(size.x).min(frame.size.width), px(size.y)),
+            };
+            let fits =
+                header.size.width >= px(size.x / 2.) && header.size.height <= frame.size.height;
+            if fits
+                && header.intersects(&self.bounds)
+                && headers.iter().all(|(_, other)| !other.intersects(&header))
+            {
+                headers.push((*id, header));
+            }
+        }
+        headers
+    }
+
+    /// `id` が `outer` 自身か、その枠の中にあるか
+    fn within(&self, id: NodeId, outer: NodeId) -> bool {
+        let mut id = Some(id);
+        for _ in 0..=self.homes.len() {
+            match id {
+                Some(inner) if inner == outer => return true,
+                Some(inner) => id = self.homes.get(&inner).copied(),
+                None => break,
+            }
+        }
+        false
     }
 
     fn look(&self, from: NodeId, to: NodeId) -> EdgeLook {
         self.looks.get(&(from, to)).cloned().unwrap_or_default()
+    }
+
+    fn edge_look(&self, edge: &EdgePath) -> EdgeLook {
+        let look = self.look(edge.parent, edge.child);
+        match look.reversed {
+            _ if !edge.reversed => look,
+            Some(reversed) => *reversed,
+            None => EdgeLook {
+                dashed: !look.dashed,
+                ..look
+            },
+        }
     }
 
     fn dragged(&self) -> Option<NodeId> {
@@ -546,7 +788,15 @@ impl<T: 'static> TreeView<T> {
     }
 
     /// ノードを描く要素を作る
-    fn card(&self, id: NodeId, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    /// ノードを描く要素を作り、大きさを決める。`exact` は画面での大きさ。なければ中身に合わせる
+    fn card(
+        &self,
+        id: NodeId,
+        exact: Option<Size<Pixels>>,
+        zoom: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<(AnyElement, Size<Pixels>)> {
         let (dragging, drop_parent) = match self.gesture {
             Gesture::Dragging {
                 id: dragged,
@@ -563,30 +813,41 @@ impl<T: 'static> TreeView<T> {
             value: self.tree.get(id)?,
             dragging,
             drop_parent,
+            is_frame: self.motion.frame(id).is_some(),
+            zoom,
         };
         let content = (self.render_node)(state, window, cx);
         let frame = div()
             .id(ElementId::NamedInteger("ultra-tree-node".into(), id.0))
             .when(dragging, |frame| frame.opacity(0.85));
-        let frame = match self.sizing {
-            NodeSizing::Fixed(size) => frame.w(size.width).h(size.height).overflow_hidden(),
-            NodeSizing::Auto {
-                min_width,
-                max_width,
-            } => frame.min_w(min_width).max_w(max_width),
+        let frame = match (exact, self.sizing) {
+            (Some(size), _) | (None, NodeSizing::Fixed(size)) => {
+                frame.w(size.width).h(size.height).overflow_hidden()
+            }
+            (
+                None,
+                NodeSizing::Auto {
+                    min_width,
+                    max_width,
+                },
+            ) => frame.min_w(min_width).max_w(max_width),
         };
-        Some(frame.child(content).into_any_element())
+        let mut card = frame.child(content).into_any_element();
+        let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+        let rem = window.rem_size() * zoom;
+        let size = window.with_rem_size(Some(rem), |window| card.layout_as_root(space, window, cx));
+        Some((card, size))
     }
 
     /// ノードを描く位置（ウィンドウの座標）。ビューの外なら `None`
-    fn visible_origin(&self, id: NodeId) -> Option<Point<Pixels>> {
+    fn visible_bounds(&self, id: NodeId) -> Option<Bounds<Pixels>> {
         let center = if self.dragged() == Some(id) {
             self.dragged_center()
         } else {
             self.motion.node(id)
         }?;
         let bounds = self.to_bounds(Rect::from_center(center, *self.sizes.get(&id)?));
-        bounds.intersects(&self.bounds).then_some(bounds.origin)
+        bounds.intersects(&self.bounds).then_some(bounds)
     }
 
     /// ドラッグ中のノードの真ん中（ビューの中の位置）
@@ -607,7 +868,7 @@ impl<T: 'static> TreeView<T> {
             self.options.direction,
             (self.options.node_gap, self.options.layer_gap),
             id,
-            self.to_view(cursor) - self.base(self.bounds.size),
+            self.to_view(cursor),
         )
         // 親を残したまま、根にはなれない
         .filter(|target| {
@@ -653,7 +914,7 @@ impl<T: 'static> TreeView<T> {
                 if f32::from(moved.x).hypot(moved.y.into()) < DRAG_START {
                     return;
                 }
-                if !self.draggable {
+                if !self.draggable || !self.homes.is_empty() {
                     self.gesture = Gesture::Panning { last: start };
                     return self.mouse_move(event, cx);
                 }
@@ -723,6 +984,11 @@ impl<T: 'static> TreeView<T> {
 
     fn scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(WHEEL_LINE);
+        if event.modifiers.control {
+            let ratio = (f32::from(delta.y) * ZOOM_SPEED).exp();
+            self.zoom_at(self.zoom * ratio, event.position);
+            return cx.notify();
+        }
         self.pan = self.pan + Vec2::new(delta.x.into(), delta.y.into());
         self.clamp_pan();
         self.refresh_target();
@@ -779,6 +1045,7 @@ impl<T: 'static> Render for TreeView<T> {
             .child(TreeElement {
                 view: cx.entity(),
                 cards: Vec::new(),
+                plain: Vec::new(),
                 dragged: self.dragged(),
             })
     }
@@ -787,7 +1054,10 @@ impl<T: 'static> Render for TreeView<T> {
 /// ノードを測って置き、線と目印を描く要素
 struct TreeElement<T: 'static> {
     view: Entity<TreeView<T>>,
-    cards: Vec<(NodeId, AnyElement)>,
+    /// 中身を描くノードと、その拡大率
+    cards: Vec<(NodeId, f32, AnyElement)>,
+    /// 色だけを描くノード
+    plain: Vec<(Bounds<Pixels>, Hsla)>,
     dragged: Option<NodeId>,
 }
 
@@ -825,45 +1095,65 @@ impl<T: 'static> Element for TreeElement<T> {
         window: &mut Window,
         cx: &mut App,
     ) -> Hitbox {
-        let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
         let now = cx.background_executor().now();
         let mut cards = self.view.update(cx, |view, cx| {
-            let ids: Vec<NodeId> = view.tree.ids().collect();
             // 中身に合わせるときは、測るためにすべて作る。固定なら、見えるものだけを後で作る
-            let mut measured = Vec::new();
+            let mut measured = HashMap::new();
             let sizes = match view.sizing {
-                NodeSizing::Fixed(size) => {
+                NodeSizing::Fixed(size) => view.dirty.then(|| {
                     let size = Vec2::new(size.width.into(), size.height.into());
-                    ids.iter().map(|id| (*id, size)).collect()
-                }
+                    view.tree.ids().map(|id| (id, size)).collect()
+                }),
                 NodeSizing::Auto { .. } => {
-                    for id in &ids {
-                        if let Some(mut card) = view.card(*id, window, cx) {
-                            let size = card.layout_as_root(space, window, cx);
-                            let size = Vec2::new(size.width.into(), size.height.into());
-                            measured.push((*id, size, card));
-                        }
-                    }
-                    measured.iter().map(|(id, size, _)| (*id, *size)).collect()
+                    let ids: Vec<NodeId> = view.tree.ids().collect();
+                    let cards = ids.into_iter().filter_map(|id| {
+                        let (card, size) = view.card(id, None, 1., window, cx)?;
+                        measured.insert(id, card);
+                        Some((id, Vec2::new(size.width.into(), size.height.into())))
+                    });
+                    Some(cards.collect())
                 }
             };
             view.arrange(sizes, bounds, now);
             if view.animating {
                 window.request_animation_frame();
             }
-            if matches!(view.sizing, NodeSizing::Auto { .. }) {
-                return measured
-                    .into_iter()
-                    .filter_map(|(id, _, card)| Some((id, view.visible_origin(id)?, card)))
-                    .collect();
-            }
+            view.headers = view.big_headers();
+            let zoom = view.zoom;
+            let simple = zoom < view.style.plain_zoom;
             let mut cards = Vec::new();
-            for id in ids {
-                if let Some(origin) = view.visible_origin(id)
-                    && let Some(mut card) = view.card(id, window, cx)
+            for id in view.tree.ids() {
+                if view.headers.iter().any(|(header, _)| *header == id) {
+                    continue;
+                }
+                let Some(bounds) = view.visible_bounds(id) else {
+                    continue;
+                };
+                if simple {
+                    let color = match (&view.plain_color, view.tree.get(id)) {
+                        (Some(color), Some(value)) => color(value),
+                        _ => view.style.edge_color,
+                    };
+                    self.plain.push((bounds, color));
+                    continue;
+                }
+                let card = if zoom == 1. {
+                    measured.remove(&id)
+                } else {
+                    None
+                };
+                let card = card.or_else(|| {
+                    let (card, _) = view.card(id, Some(bounds.size), zoom, window, cx)?;
+                    Some(card)
+                });
+                if let Some(card) = card {
+                    cards.push((id, zoom, bounds.origin, card));
+                }
+            }
+            for (id, bounds) in &view.headers {
+                if let Some((card, _)) = view.card(*id, Some(bounds.size), HEADER_ZOOM, window, cx)
                 {
-                    card.layout_as_root(space, window, cx);
-                    cards.push((id, origin, card));
+                    cards.push((*id, HEADER_ZOOM, bounds.origin, card));
                 }
             }
             cards
@@ -873,9 +1163,12 @@ impl<T: 'static> Element for TreeElement<T> {
         cards.sort_by_key(|(id, ..)| self.dragged == Some(*id));
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-            for (id, origin, mut card) in cards {
-                card.prepaint_at(origin, window, cx);
-                self.cards.push((id, card));
+            let rem = window.rem_size();
+            for (id, zoom, origin, mut card) in cards {
+                window.with_rem_size(Some(rem * zoom), |window| {
+                    card.prepaint_at(origin, window, cx);
+                });
+                self.cards.push((id, zoom, card));
             }
             hitbox
         })
@@ -900,23 +1193,21 @@ impl<T: 'static> Element for TreeElement<T> {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let view = self.view.read(cx);
             let emphasized = view.emphasized();
-            let strong = |a: NodeId, b: NodeId| emphasized.is_none_or(|id| id == a || id == b);
+            let strong = move |view: &TreeView<T>, a: NodeId, b: NodeId| {
+                emphasized.is_none_or(|id| view.within(a, id) || view.within(b, id))
+            };
             let mut labels = Vec::new();
+            paint_frames(view, window);
             // 強調する線を、ほかの線の上に描く
             for pass in [false, true] {
-                paint_references(view, |a, b| strong(a, b) == pass, pass, window);
-                for edge in &view.layout.edges {
-                    if strong(edge.parent, edge.child) == pass
-                        && let Some(points) = view.edge_points(edge)
-                        && view.in_sight(&points)
-                    {
-                        let look = view.look(edge.parent, edge.child);
-                        paint_edge(view, &points, &look, pass, window);
-                        if pass && let Some(label) = look.label {
-                            labels.push((label_position(&points), label));
-                        }
-                    }
-                }
+                paint_references(view, |a, b| strong(view, a, b) == pass, pass, window);
+                paint_edges(
+                    view,
+                    |a, b| strong(view, a, b) == pass,
+                    pass,
+                    &mut labels,
+                    window,
+                );
             }
             if let Some(home) = self.dragged.and_then(|id| view.node_bounds(id)) {
                 window.paint_quad(quad(
@@ -932,14 +1223,18 @@ impl<T: 'static> Element for TreeElement<T> {
             let (dragged, others): (Vec<_>, Vec<_>) = self
                 .cards
                 .iter_mut()
-                .partition(|(id, _)| self.dragged == Some(*id));
-            for (_, card) in others {
-                card.paint(window, cx);
+                .partition(|(id, ..)| self.dragged == Some(*id));
+            for (bounds, color) in self.plain.drain(..) {
+                window.paint_quad(fill(bounds, color));
+            }
+            let rem = window.rem_size();
+            for (_, zoom, card) in others {
+                window.with_rem_size(Some(rem * *zoom), |window| card.paint(window, cx));
             }
             // ノードの裏に隠れると、別のノードから出た線に見えるので、上に重ねる
             let view = self.view.read(cx);
             for &(from, to) in view.tree.cycle_links() {
-                let (look, strong) = (view.look(from, to), strong(from, to));
+                let (look, strong) = (view.look(from, to), strong(view, from, to));
                 let middle = paint_cycle(view, from, to, &look, strong, window);
                 if strong && let (Some(middle), Some(label)) = (middle, look.label) {
                     labels.push((middle, label));
@@ -952,11 +1247,15 @@ impl<T: 'static> Element for TreeElement<T> {
                 .filter(|(center, _)| bounds.contains(center))
                 .collect();
             let (color, background) = (view.style.label_color, view.style.label_background);
-            for (center, label) in labels {
-                paint_label(center, label, color, background, window, cx);
+            // 縮めたときは、文字で線が埋まるので出さない
+            let zoom = view.zoom.min(1.);
+            if zoom >= LABEL_ZOOM {
+                for (center, label) in labels {
+                    paint_label(center, label, zoom, color, background, window, cx);
+                }
             }
-            for (_, card) in dragged {
-                card.paint(window, cx);
+            for (_, zoom, card) in dragged {
+                window.with_rem_size(Some(rem * *zoom), |window| card.paint(window, cx));
             }
         });
     }
@@ -1001,36 +1300,111 @@ impl<T: 'static> TreeElement<T> {
     }
 }
 
-/// 線を描く。点の間は、直線と曲線が交互に続く
-fn paint_edge<T>(
-    view: &TreeView<T>,
-    points: &[Vec2],
-    look: &EdgeLook,
-    strong: bool,
-    window: &mut Window,
-) {
-    let direction = view.options.direction;
-    let mut path = PathBuilder::stroke(look.width.unwrap_or(view.style.edge_width));
-    if look.dashed {
-        path = path.dash_array(&[px(5.), px(4.)]);
-    }
-    path.move_to(view.to_window(points[0]));
-    for (i, pair) in points.windows(2).enumerate() {
-        let end = view.to_window(pair[1]);
-        if i % 2 == 0 {
-            path.line_to(end);
-        } else {
-            // 段の向きにまっすぐ出て、まっすぐ入る
-            let (a, b) = (direction.swap(pair[0]), direction.swap(pair[1]));
-            let middle = (a.y + b.y) / 2.;
-            let control = |x: f32| view.to_window(direction.swap(Vec2::new(x, middle)));
-            path.cubic_bezier_to(end, control(a.x), control(b.x));
+/// 枠を、外側から描く
+fn paint_frames<T>(view: &TreeView<T>, window: &mut Window) {
+    for (id, _) in &view.layout.frames {
+        let Some(rect) = view.motion.frame(*id) else {
+            continue;
+        };
+        let bounds = view.to_bounds(rect);
+        if bounds.intersects(&view.bounds) {
+            let color = view.frame_colors.get(id).copied();
+            window.paint_quad(quad(
+                bounds,
+                px(6.),
+                view.style.frame_background,
+                px(1.),
+                color.unwrap_or(view.style.edge_color),
+                BorderStyle::Solid,
+            ));
         }
     }
-    if let Ok(path) = path.build() {
-        let color = look.color.unwrap_or(view.style.edge_color);
-        window.paint_path(path, shade(color, strong));
+}
+
+/// 線の色・太さ・破線
+type Stroke = (Hsla, Pixels, bool);
+
+/// 親子の線を描き、添える文字と位置を `labels` に足す。見た目の同じ線は、まとめて描く
+fn paint_edges<T>(
+    view: &TreeView<T>,
+    pick: impl Fn(NodeId, NodeId) -> bool,
+    strong: bool,
+    labels: &mut Vec<(Vec2, SharedString)>,
+    window: &mut Window,
+) {
+    let mut groups: Vec<(Stroke, Vec<Vec<Vec2>>)> = Vec::new();
+    for edge in &view.layout.edges {
+        if !pick(edge.parent, edge.child) {
+            continue;
+        }
+        let Some(points) = view
+            .edge_points(edge)
+            .filter(|points| view.in_sight(points))
+        else {
+            continue;
+        };
+        let look = view.edge_look(edge);
+        if strong && let Some(label) = look.label {
+            labels.push((label_position(&points), label));
+        }
+        let key = (
+            look.color.unwrap_or(view.style.edge_color),
+            look.width.unwrap_or(view.style.edge_width),
+            look.dashed,
+        );
+        match groups.iter_mut().find(|(other, _)| *other == key) {
+            Some((_, edges)) => edges.push(points),
+            None => groups.push((key, vec![points])),
+        }
     }
+    for ((color, width, dashed), edges) in groups {
+        for edges in edges.chunks(if dashed { 1 } else { BATCH }) {
+            let mut path = PathBuilder::stroke(view.stroke(width));
+            if dashed {
+                path = path.dash_array(&[px(5.), px(4.)]);
+            }
+            for points in edges {
+                trace_edge(view, points, &mut path);
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, shade(color, strong));
+            }
+        }
+    }
+}
+
+/// 線をたどる。点の間は、直線と曲線が交互に続く。見えない所は飛ばし、
+/// 縮めて見分けられない曲がりは直線にする（大きな図では、線の形を作るのにいちばん時間がかかる）
+fn trace_edge<T>(view: &TreeView<T>, points: &[Vec2], path: &mut PathBuilder) {
+    let direction = view.options.direction;
+    // いま筆のある点
+    let mut pen = None;
+    for (i, pair) in points.windows(2).enumerate() {
+        if !view.in_sight(pair) {
+            continue;
+        }
+        let far = |a: Vec2, b: Vec2, limit: f32| {
+            let moved = b - a;
+            moved.x.abs().max(moved.y.abs()) * view.zoom >= limit
+        };
+        if pen.is_none_or(|pen| far(pen, pair[0], 0.01)) {
+            path.move_to(view.to_window(pair[0]));
+        }
+        let (a, b) = (direction.swap(pair[0]), direction.swap(pair[1]));
+        if i % 2 == 0 || (b.x - a.x).abs() * view.zoom < 1. || !far(pair[0], pair[1], SMOOTH) {
+            path.line_to(view.to_window(pair[1]));
+        } else {
+            // 段の向きにまっすぐ出て、まっすぐ入る
+            let middle = (a.y + b.y) / 2.;
+            let control = |x: f32| view.to_window(direction.swap(Vec2::new(x, middle)));
+            path.cubic_bezier_to(view.to_window(pair[1]), control(a.x), control(b.x));
+        }
+        pen = Some(pair[1]);
+    }
+}
+
+fn scaled(v: Vec2, ratio: f32) -> Vec2 {
+    Vec2::new(v.x * ratio, v.y * ratio)
 }
 
 fn shade(color: Hsla, strong: bool) -> Hsla {
@@ -1053,6 +1427,7 @@ fn label_position(points: &[Vec2]) -> Vec2 {
 fn paint_label(
     center: Point<Pixels>,
     label: SharedString,
+    zoom: f32,
     color: Hsla,
     background: Hsla,
     window: &mut Window,
@@ -1063,11 +1438,12 @@ fn paint_label(
     let run = style.to_run(label.len());
     let line = window
         .text_system()
-        .shape_line(label, LABEL_SIZE, &[run], None);
-    let area = Bounds::centered_at(center, size(line.width() + px(8.), LABEL_HEIGHT));
+        .shape_line(label, LABEL_SIZE * zoom, &[run], None);
+    let height = LABEL_HEIGHT * zoom;
+    let area = Bounds::centered_at(center, size(line.width() + px(8.), height));
     window.paint_quad(quad(
         area,
-        LABEL_HEIGHT / 2.,
+        height / 2.,
         background,
         px(0.),
         transparent_black(),
@@ -1075,7 +1451,7 @@ fn paint_label(
     ));
     let origin = area.origin + point(px(4.), px(0.));
     // 文字を描けなくても、線は見えるので続ける
-    let _ = line.paint(origin, LABEL_HEIGHT, TextAlign::Left, None, window, cx);
+    let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
 }
 
 /// 参考の線を、親子の線とノードの裏に描く。数が多いので、いくつかずつまとめる
@@ -1092,8 +1468,8 @@ fn paint_references<T>(
         .filter_map(|(a, b)| view.reference_curve(*a, *b))
         .filter(|curve| view.in_sight(curve))
         .collect();
-    for curves in curves.chunks(REFERENCE_BATCH) {
-        let mut path = PathBuilder::stroke(view.style.reference_width);
+    for curves in curves.chunks(BATCH) {
+        let mut path = PathBuilder::stroke(view.stroke(view.style.reference_width));
         for curve in curves {
             let [start, out, into, end] = curve.map(|p| view.to_window(p));
             path.move_to(start);
@@ -1131,7 +1507,7 @@ fn paint_cycle<T>(
     let outside = start.x.max(end.x) + 20. + (start.y - end.y).abs() * 0.15;
     let at = |x: f32, y: f32| view.to_window(direction.swap(Vec2::new(x, y)));
     let color = shade(look.color.unwrap_or(view.style.cycle_color), strong);
-    let width = look.width.unwrap_or(view.style.edge_width);
+    let width = view.stroke(look.width.unwrap_or(view.style.edge_width));
 
     let tip = end.x + CYCLE_ARROW;
     let mut path = PathBuilder::stroke(width).dash_array(&[px(5.), px(4.)]);
@@ -1178,8 +1554,6 @@ fn paint_hint<T>(view: &TreeView<T>, window: &mut Window) {
     match target.hint {
         Hint::Into(id) => frame(id, window),
         Hint::Line(start, end) => {
-            let base = view.base(view.bounds.size);
-            let (start, end) = (start + base, end + base);
             if let Some(parent) = target.placement.parent {
                 frame(parent, window);
                 if let Some(points) = parent_link(view, parent, start, end) {
@@ -1526,5 +1900,86 @@ mod tests {
         cx.simulate_mouse_up(start + moved, MouseButton::Left, Modifiers::none());
         assert_eq!(sample.bounds(sample.a, cx).origin, before + moved);
         assert_eq!(sample.view.read_with(cx, |view, _| view.tree().len()), 5);
+    }
+
+    #[gpui::test]
+    fn 枠を開いても_押したものは動かず_中身は枠から広がる(
+        cx: &mut TestAppContext,
+    ) {
+        let (sample, cx) = open(auto(), cx);
+        let (a, b, x) = (sample.a, sample.b, sample.x);
+        let before = sample.bounds(b, cx);
+        let new = sample.view.update(cx, |view, cx| {
+            let ids = view.update_tree(
+                |tree| [(); 3].map(|()| tree.insert_root(size(px(100.), px(40.)))),
+                cx,
+            );
+            view.set_frames(ids.map(|id| (id, b)).into(), cx);
+            view.keep_still(b, cx);
+            ids
+        });
+        cx.run_until_parked();
+        // 開いた直後は、枠も中身も、押したものの所にある
+        assert_eq!(sample.bounds(b, cx).origin, before.origin);
+        assert_eq!(sample.bounds(new[0], cx).center(), before.center());
+        for _ in 0..90 {
+            sample.frame(cx);
+        }
+        let after = sample.bounds(b, cx);
+        assert!((after.origin.x - before.origin.x).abs() < px(0.5));
+        assert!((after.origin.y - before.origin.y).abs() < px(0.5));
+        for id in new {
+            assert!(sample.bounds(id, cx).origin.y >= after.bottom());
+        }
+        // 閉じても、残ったノードは残る
+        sample.view.update(cx, |view, cx| {
+            view.update_tree(|tree| new.map(|id| tree.remove(id)), cx);
+            view.set_frames(HashMap::new(), cx);
+        });
+        for _ in 0..90 {
+            sample.frame(cx);
+        }
+        assert!(sample.bounds(x, cx).origin.y > sample.bounds(a, cx).origin.y);
+    }
+
+    #[gpui::test]
+    fn ホイールで縮めても_指している所は動かない(cx: &mut TestAppContext) {
+        let (sample, cx) = open(auto(), cx);
+        let before = sample.bounds(sample.x, cx);
+        cx.simulate_event(ScrollEvent {
+            position: before.origin,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-100.))),
+            modifiers: Modifiers::control(),
+            ..Default::default()
+        });
+        let after = sample.bounds(sample.x, cx);
+        let zoom = sample.view.read_with(cx, |view, _| view.zoom());
+        assert!((0.7..0.8).contains(&zoom));
+        assert!((after.origin.x - before.origin.x).abs() < px(0.5));
+        assert!((after.origin.y - before.origin.y).abs() < px(0.5));
+        assert!((after.size.width - before.size.width * zoom).abs() < px(0.5));
+
+        sample.view.update(cx, |view, cx| view.set_zoom(3., cx));
+        sample.view.update(cx, |view, cx| view.zoom_to_fit(cx));
+        cx.run_until_parked();
+        let window = sample.view.read_with(cx, |view, _| view.bounds);
+        for id in [sample.a, sample.b, sample.x, sample.y, sample.z] {
+            let bounds = sample.bounds(id, cx);
+            assert!(window.contains(&bounds.origin) && window.contains(&bounds.bottom_right()));
+        }
+    }
+
+    #[gpui::test]
+    fn 枠があるときは_置き直さない(cx: &mut TestAppContext) {
+        let (sample, cx) = open(auto(), cx);
+        let (a, b, z) = (sample.a, sample.b, sample.z);
+        sample.view.update(cx, |view, cx| {
+            view.set_frames(HashMap::from([(z, b)]), cx);
+        });
+        cx.run_until_parked();
+        let end = sample.drag(sample.x, z, 0.5, Modifiers::default(), cx);
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        assert_eq!(sample.children(a, cx), [sample.x, sample.y]);
+        assert!(sample.events.borrow().is_empty());
     }
 }

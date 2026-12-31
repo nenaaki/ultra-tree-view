@@ -18,6 +18,8 @@ gpui_platform = "0.3.0"
 
 [profile.dev]
 debug = "line-tables-only"
+# 大きな図の配置に時間がかかるので、デモもなめらかに動くようにする
+opt-level = 2
 
 # 依存クレートは中をデバッグしないので、成果物を小さくし、描画が滑らかになるように最適化する
 [profile.dev.package."*"]
