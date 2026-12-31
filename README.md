@@ -1,0 +1,105 @@
+# ultra-tree-view
+
+親も子も複数持てる、順序つきのツリーを表示する Windows 用の Rust ライブラリです。描画には [GPUI](https://gpui.rs) 0.3.0 を使います。依存関係のように、1 つのものが複数の親を持つ構造を見せるのに向いています。
+
+## 動かす
+
+```powershell
+cargo run --example basic
+```
+
+### ビルドに必要なもの
+
+`x86_64-pc-windows-gnu` で確かめています。
+
+| もの | 何のために要るか |
+|---|---|
+| Rust 1.100（`rust-toolchain.toml` で固定） | gpui 0.3.0 が、Rust 1.97 では未安定の機能を使うため |
+| [WinLibs](https://winlibs.com)（MinGW-w64 の gcc 一式） | リンクと、gpui のマニフェストの埋め込み（`windres`） |
+| Windows SDK（デスクトップ C++ x64） | gpui がシェーダーを `fxc.exe` でコンパイルするため |
+
+## 組み込む
+
+```toml
+[dependencies]
+ultra-tree-view = { git = "https://github.com/nenaaki/ultra-tree-view" }
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = "0.3.0" # ウィンドウを開くアプリの側で使う
+```
+
+## 使い方
+
+```rust
+let mut tree = Tree::new();
+let a = tree.insert_root("A");
+let b = tree.insert_root("B");
+let x = tree.insert_child(a, "X")?;
+tree.link(b, x)?; // X の親は A と B
+tree.connect(x, a)?; // 循環するので、赤い点線になる
+
+let view = cx.new(|cx| {
+    TreeView::new(tree, |node, _, _| div().p_2().child(*node.value).into_any_element(), cx)
+        .sizing(NodeSizing::Fixed(size(px(150.), px(56.))))
+});
+```
+
+| `NodeSizing` | 大きさ |
+|---|---|
+| `Fixed(size)` | すべて同じ。はみ出した中身は切り取る |
+| `Auto { min_width, max_width }`（既定） | 中身に合わせて、ノードごとに決まる。測るため毎回すべてのノードを作るので、多いときは `Fixed` が速い |
+
+`TreeView::set_edge_looks` は、線ごとの太さ・色・添える文字を決めます。`TreeView::emerge_from` は、新しいノードが指定したノードの位置から広がるように見せます。`LayoutOptions::wrap_isolated` は、つながりのないノードを図の後ろに折り返して並べます。
+
+`TreeView::set_references` は、親子とは別の参考のつながりを、向きのない薄い線で重ねます。配置には影響しません。
+
+伸びる向き（上から下・左から右）と間隔は `LayoutOptions`、線の色などは `TreeStyle` で変えます。置き直しとクリックは `TreeEvent` で知らせます。
+
+## 操作
+
+| 操作 | 結果 |
+|---|---|
+| ノードの真ん中に落とす | その子の最後に入る |
+| ノードの端や隣に落とす | その前後に入る |
+| Ctrl を押しながら落とす | いまの親を残し、親を増やす |
+| ノードを指す | つながる線だけを濃く見せる |
+| Esc | ドラッグをやめる |
+| 何もない所をドラッグ・ホイール | 表示する場所を動かす |
+
+Ctrl なしで別の親へ落とすと、**いまの親はすべて外れます**。同じ親の中での並べ替えなら、ほかの親は残ります。
+
+## 並び順
+
+- 親ごとの子の並びを必ず守って配置します。線の交差を減らすために並びを変えることはしません
+- 親どうしで並びが食い違うときは、先に並ぶ親に合わせます
+
+## 循環
+
+循環を閉じるつながりは、親子にも段の計算にも入れず、参照先へ向かう**赤い点線の矢印**で重ねて描きます（色は `TreeStyle::cycle_color`）。
+
+- `Tree::from_links` は、つながりの一覧からまとめて作ります。循環では、次の順で上位を**推定**します
+  1. 根からたどって先に着くほう
+  2. 循環の外から参照される数が多いほう
+  3. 参照している数が多いほう
+  4. 先に渡したほう
+- 根のない循環では、参照している数がいちばん多いものを根の代わりにします
+- `Tree::connect` は 1 本ずつつなぎます。推定はせず、先につないだほうを親子とします
+- 推定が違うときは、`Tree::promote` で上位と下位を入れ替えます
+- 移動や削除で循環でなくなった点線は、ふつうの親子の線に変わります
+
+## まだないもの
+
+- 画面から循環の上位と下位を入れ替える操作（いまは `Tree::promote` だけ）
+- 拡大・縮小、元に戻す
+- 折りたたみ（使う側でツリーを作り直して `update_tree` で差し替え、`emerge_from` で開いた所から広げる）
+
+## 構成
+
+| ファイル | 中身 |
+|---|---|
+| `src/tree.rs` | ノードとつながり |
+| `src/infer.rs` | 循環の上位の推定 |
+| `src/layout.rs` | 配置の計算（画面に依存しない） |
+| `src/drop.rs` | 落とす場所の判定 |
+| `src/motion.rs` | アニメーション |
+| `src/view.rs` | GPUI のビュー |
+| `examples/basic.rs` | デモ |

@@ -1,0 +1,24 @@
+[package]
+name = "ultra-tree-view"
+version = "0.1.0"
+edition = "2024"
+description = "親も子も複数持てる、順序つきのツリーを表示する Windows 用の GPUI ライブラリ"
+publish = false
+
+[dependencies]
+# GUI（Zed の GPUI）。Windows だけが対象なので既定の feature は外す
+gpui = { version = "0.3.0", default-features = false }
+
+[dev-dependencies]
+# 画面の操作（ドラッグなど）を、ウィンドウを出さずに試す
+gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }
+# デモのウィンドウを開く
+gpui_platform = "0.3.0"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# 依存クレートは中をデバッグしないので、成果物を小さくし、描画が滑らかになるように最適化する
+[profile.dev.package."*"]
+debug = false
+opt-level = 2

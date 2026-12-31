@@ -1,0 +1,4 @@
+# gpui 0.3.0（gpui-macros）は Rust 1.97 では未安定の機能を使うため、1.100 を使う
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy"]
