@@ -13,7 +13,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::hash::{BuildHasher, Hash};
-use std::rc::Rc;
 
 use crate::hash::{Map, Set};
 use crate::tree::{NodeId, Tree};
@@ -160,6 +159,18 @@ struct Slot {
     below: Vec<usize>,
 }
 
+impl Slot {
+    fn new(node: Option<NodeId>, layer: usize, size: Vec2) -> Self {
+        Self {
+            node,
+            layer,
+            size,
+            above: Vec::new(),
+            below: Vec::new(),
+        }
+    }
+}
+
 /// 横の位置と、奥行きの範囲。線がまっすぐ通る所
 #[derive(Debug, Clone, Copy)]
 struct Run {
@@ -196,6 +207,61 @@ struct Level {
     layers: Vec<Vec<NodeId>>,
 }
 
+/// 1 つの枠の中の、並べるもの（通り道も含む）とそのつながり
+struct Graph {
+    /// 先に `linked` の順のノード、後に通り道
+    slots: Vec<Slot>,
+    /// 線ごとの、始まりから終わりまでに通るもの
+    chains: Vec<(Link, Vec<usize>)>,
+    /// ノードの最初の段と、最後の次の段。枠の外から入る口と、外へ出る口は、その前後に置く
+    first: usize,
+    last: usize,
+    layer_count: usize,
+}
+
+impl Graph {
+    fn new(linked: &[(NodeId, Vec2)], links: &[Link]) -> Self {
+        let first = usize::from(links.iter().any(|(from, _)| from.is_none()));
+        let depths = depths(linked, links);
+        let count = depths.values().map(|depth| depth + 1).max().unwrap_or(0);
+        let last = first + count;
+        let layer_count = last + usize::from(links.iter().any(|(_, to)| to.is_none()));
+
+        let nodes = linked
+            .iter()
+            .map(|&(id, size)| Slot::new(Some(id), first + depths[&id], size));
+        let mut slots: Vec<Slot> = nodes.collect();
+        let index: Map<NodeId, usize> = linked.iter().map(|(id, _)| *id).zip(0..).collect();
+        let mut chains = Vec::new();
+        for &(from, to) in links {
+            let mut pass = |layer: usize| {
+                slots.push(Slot::new(None, layer, Vec2::default()));
+                slots.len() - 1
+            };
+            let start = from.map_or_else(|| pass(0), |id| index[&id]);
+            let end = to.map_or_else(|| pass(last), |id| index[&id]);
+            let mut chain = vec![start];
+            for layer in slots[start].layer + 1..slots[end].layer {
+                chain.push(slots.len());
+                slots.push(Slot::new(None, layer, Vec2::default()));
+            }
+            chain.push(end);
+            for pair in chain.windows(2) {
+                slots[pair[0]].below.push(pair[1]);
+                slots[pair[1]].above.push(pair[0]);
+            }
+            chains.push(((from, to), chain));
+        }
+        Self {
+            slots,
+            chains,
+            first,
+            last,
+            layer_count,
+        }
+    }
+}
+
 /// 前の配置の、枠ごとの結果
 #[derive(Default)]
 pub(crate) struct Cache {
@@ -205,17 +271,19 @@ pub(crate) struct Cache {
 struct Known {
     input: Input,
     sizes: Sizes,
-    level: Rc<Level>,
+    level: Level,
     /// 段ごとの並び（通り道も含む番号）
     rows: Vec<Vec<usize>>,
 }
 
-/// 並び順を決めるもの
+/// 並び順を決めるもの。[`arrange`] は、これと [`Sizes`] だけから配置を決める
 #[derive(PartialEq)]
 struct Input {
     members: Vec<NodeId>,
     links: Vec<Link>,
+    /// `members` の順に、つながりがなく、図の後ろに置くか
     isolated: Vec<bool>,
+    /// `members` のうちの根を、並べる順に
     roots: Vec<NodeId>,
     options: LayoutOptions,
 }
@@ -223,9 +291,35 @@ struct Input {
 /// 並び順には効かず、位置だけを変えるもの
 #[derive(PartialEq)]
 struct Sizes {
+    /// `members` の順に、大きさ（横, 奥行き）
     nodes: Vec<Vec2>,
+    /// `members` の順に、枠か
     frames: Vec<bool>,
+    /// 見出しの大きさ（幅, 高さ）
     header: Option<Vec2>,
+}
+
+/// ノードごとの、いちばん外の枠から自分までの道筋
+struct Paths(Map<NodeId, Vec<NodeId>>);
+
+impl Paths {
+    fn new<T, S: BuildHasher>(tree: &Tree<T>, homes: &HashMap<NodeId, NodeId, S>) -> Self {
+        Self(tree.ids().map(|id| (id, path(tree, homes, id))).collect())
+    }
+
+    fn of(&self, id: NodeId) -> &[NodeId] {
+        &self.0[&id]
+    }
+
+    /// `id` への道筋の `depth` 番目を並べる枠
+    fn level_at(&self, id: NodeId, depth: usize) -> Option<NodeId> {
+        depth.checked_sub(1).map(|i| self.of(id)[i])
+    }
+
+    /// `id` を並べる枠
+    fn frame_of(&self, id: NodeId) -> Option<NodeId> {
+        self.level_at(id, self.of(id).len() - 1)
+    }
 }
 
 /// 線を、枠の入れ子に沿ってどう通すか
@@ -246,6 +340,14 @@ impl Route {
         } else {
             (self.parent, self.child)
         }
+    }
+
+    /// 両端が分かれる所の、親の側と子の側
+    fn fork(&self, paths: &Paths) -> (NodeId, NodeId) {
+        (
+            paths.of(self.parent)[self.meet],
+            paths.of(self.child)[self.meet],
+        )
     }
 }
 
@@ -278,20 +380,32 @@ pub(crate) fn layout_cached<T, S: BuildHasher>(
     options: &LayoutOptions,
     cache: &mut Cache,
 ) -> Layout {
-    let direction = options.direction;
-    // 外側の枠から、自分まで
-    let paths: Map<NodeId, Vec<NodeId>> =
-        tree.ids().map(|id| (id, path(tree, homes, id))).collect();
-    let frame_of = |id: NodeId| paths[&id].iter().rev().nth(1).copied();
-    let mut members: Map<Option<NodeId>, Vec<NodeId>> = Map::default();
-    for id in tree.ids() {
-        members.entry(frame_of(id)).or_default().push(id);
-    }
+    let paths = Paths::new(tree, homes);
+    let routes = find_routes(tree, &paths);
+    let frames = arrange_frames(tree, &paths, &routes, &size, options, cache);
+    let (mut layout, origins) = place(&frames, &cache.levels, &size, options.direction);
+    let tracer = Tracer {
+        paths: &paths,
+        levels: &cache.levels,
+        origins,
+        direction: options.direction,
+    };
+    let edges = routes.iter().map(|route| EdgePath {
+        parent: route.parent,
+        child: route.child,
+        points: tracer.trace(route, &size),
+        reversed: route.reversed,
+    });
+    layout.edges = edges.collect();
+    layout
+}
 
+/// 描く線と、その向きを決める。枠と、その中身の間の線は描かない
+fn find_routes<T>(tree: &Tree<T>, paths: &Paths) -> Vec<Route> {
     let mut routes = Vec::new();
     for parent in tree.ids() {
         for &child in tree.children(parent) {
-            let (a, b) = (&paths[&parent], &paths[&child]);
+            let (a, b) = (paths.of(parent), paths.of(child));
             let meet = a.iter().zip(b).take_while(|(a, b)| a == b).count();
             if meet < a.len() && meet < b.len() {
                 routes.push(Route {
@@ -303,32 +417,30 @@ pub(crate) fn layout_cached<T, S: BuildHasher>(
             }
         }
     }
-    let level_at = |id: NodeId, depth: usize| depth.checked_sub(1).map(|i| paths[&id][i]);
     let backward = backward(routes.iter().map(|route| {
-        let pair = (
-            paths[&route.parent][route.meet],
-            paths[&route.child][route.meet],
-        );
-        (level_at(route.parent, route.meet), pair)
+        let level = paths.level_at(route.parent, route.meet);
+        (level, route.fork(paths))
     }));
+    for route in &mut routes {
+        route.reversed = backward.contains(&route.fork(paths));
+    }
+    routes
+}
+
+/// 枠ごとの中の線と、つながりのあるもの（枠も含む）
+fn split_links(routes: &[Route], paths: &Paths) -> (Map<Option<NodeId>, Vec<Link>>, Set<NodeId>) {
     let mut links: Map<Option<NodeId>, Vec<Link>> = Map::default();
     let mut known = Set::default();
-    let mut busy: Set<NodeId> = Set::default();
-    for route in &mut routes {
-        let pair = (
-            paths[&route.parent][route.meet],
-            paths[&route.child][route.meet],
-        );
-        route.reversed = backward.contains(&pair);
+    let mut busy = Set::default();
+    for route in routes {
         let (from, to) = route.ends();
-        let (a, b) = (&paths[&from], &paths[&to]);
+        let (a, b, meet) = (paths.of(from), paths.of(to), route.meet);
         let mut add = |level: Option<NodeId>, link: Link| {
             if known.insert((level, link)) {
                 links.entry(level).or_default().push(link);
             }
         };
-        let meet = route.meet;
-        add(level_at(from, meet), (Some(a[meet]), Some(b[meet])));
+        add(paths.level_at(from, meet), (Some(a[meet]), Some(b[meet])));
         for depth in meet + 1..a.len() {
             add(Some(a[depth - 1]), (Some(a[depth]), None));
         }
@@ -337,123 +449,149 @@ pub(crate) fn layout_cached<T, S: BuildHasher>(
         }
         busy.extend(a[meet..].iter().chain(&b[meet..]));
     }
-    for (a, b) in tree.cycle_links() {
-        busy.extend(paths[a].iter().chain(&paths[b]));
-    }
+    (links, busy)
+}
 
-    // 内側の枠から大きさを決める
-    let mut frames: Vec<NodeId> = members.keys().flatten().copied().collect();
-    frames.sort_by_key(|id| (std::cmp::Reverse(paths[id].len()), *id));
+/// すべての枠の中を並べて `cache` に入れ、枠を内側から順に返す
+fn arrange_frames<T>(
+    tree: &Tree<T>,
+    paths: &Paths,
+    routes: &[Route],
+    size: impl Fn(NodeId) -> Vec2,
+    options: &LayoutOptions,
+    cache: &mut Cache,
+) -> Vec<NodeId> {
+    let mut members: Map<Option<NodeId>, Vec<NodeId>> = Map::default();
+    for id in tree.ids() {
+        members.entry(paths.frame_of(id)).or_default().push(id);
+    }
+    let (mut links, mut busy) = split_links(routes, paths);
+    for &(a, b) in tree.cycle_links() {
+        busy.extend(paths.of(a).iter().chain(paths.of(b)));
+    }
     let root_order: Map<NodeId, usize> = tree.roots().iter().copied().zip(0..).collect();
+
+    // 外側の枠の大きさは、内側の枠の大きさで決まる
+    let mut frames: Vec<NodeId> = members.keys().flatten().copied().collect();
+    frames.sort_by_key(|id| (std::cmp::Reverse(paths.of(*id).len()), *id));
     let mut old = std::mem::take(&mut cache.levels);
-    let mut levels: Map<Option<NodeId>, Rc<Level>> = Map::default();
     for frame in frames.iter().copied().map(Some).chain([None]) {
         let members = members.remove(&frame).unwrap_or_default();
-        let links = links.remove(&frame).unwrap_or_default();
-        let level_size = |id: NodeId| match levels.get(&Some(id)) {
-            Some(level) => level.size,
-            None => direction.swap(size(id)),
+        let inner = |id: NodeId| cache.levels.get(&Some(id)).map(|known| known.level.size);
+        let sizes = Sizes {
+            nodes: members
+                .iter()
+                .map(|&id| inner(id).unwrap_or_else(|| options.direction.swap(size(id))))
+                .collect(),
+            frames: members.iter().map(|&id| inner(id).is_some()).collect(),
+            header: frame.map(&size),
         };
-        let isolated = |id: NodeId| options.wrap_isolated && !busy.contains(&id);
-        let is_frame = |id: NodeId| levels.contains_key(&Some(id));
-        let root_order = |id: NodeId| root_order.get(&id).copied().unwrap_or(usize::MAX);
-
         // 根の並びは、この中での前後だけが効く
         let mut roots = members.clone();
-        roots.retain(|id| root_order(*id) != usize::MAX);
-        roots.sort_by_key(|id| root_order(*id));
+        roots.retain(|id| root_order.contains_key(id));
+        roots.sort_by_key(|id| root_order[id]);
         let input = Input {
-            isolated: members.iter().map(|id| isolated(*id)).collect(),
+            isolated: members
+                .iter()
+                .map(|id| options.wrap_isolated && !busy.contains(id))
+                .collect(),
             roots,
-            links,
+            links: links.remove(&frame).unwrap_or_default(),
             members,
             options: *options,
         };
-        let sizes = Sizes {
-            nodes: input.members.iter().map(|id| level_size(*id)).collect(),
-            frames: input.members.iter().map(|id| is_frame(*id)).collect(),
-            header: frame.map(&size),
-        };
-        let (level, rows) = match old.remove(&frame) {
-            Some(old) if old.input == input && old.sizes == sizes => (old.level, old.rows),
+        let old = old.remove(&frame).filter(|old| old.input == input);
+        let known = match old {
+            Some(old) if old.sizes == sizes => old,
             old => {
                 // 大きさだけが変わったのなら、並び順は変わらない
-                let rows = old.filter(|old| old.input == input).map(|old| old.rows);
-                let (level, rows) = arrange(
-                    &input.members,
-                    &input.links,
-                    level_size,
-                    isolated,
-                    is_frame,
-                    root_order,
-                    sizes.header,
-                    options,
+                let (level, rows) = arrange(&input, &sizes, old.map(|old| old.rows));
+                Known {
+                    input,
+                    sizes,
+                    level,
                     rows,
-                );
-                (Rc::new(level), rows)
+                }
             }
         };
-        let known = Known {
-            input,
-            sizes,
-            level: level.clone(),
-            rows,
-        };
         cache.levels.insert(frame, known);
-        levels.insert(frame, level);
     }
+    frames
+}
 
-    // 外側から位置を決める
-    let mut origins: Map<Option<NodeId>, Vec2> = [(None, Vec2::default())].into_iter().collect();
-    let mut result = Layout {
-        size: direction.swap(levels[&None].size),
+/// 外側の枠から順に、ノードと枠の位置を決める。枠の中の左上（横, 奥行き）も返す。
+/// `frames` は、内側から順に並んだ枠
+fn place(
+    frames: &[NodeId],
+    levels: &Map<Option<NodeId>, Known>,
+    size: impl Fn(NodeId) -> Vec2,
+    direction: Direction,
+) -> (Layout, Map<Option<NodeId>, Vec2>) {
+    let mut origins: Map<Option<NodeId>, Vec2> = Map::default();
+    origins.insert(None, Vec2::default());
+    let mut layout = Layout {
+        size: direction.swap(levels[&None].level.size),
         ..Layout::default()
     };
-    for frame in [None]
-        .into_iter()
-        .chain(frames.iter().rev().copied().map(Some))
-    {
-        let level = &levels[&frame];
+    let outer_first = frames.iter().rev().copied().map(Some);
+    for frame in [None].into_iter().chain(outer_first) {
+        let Known { input, level, .. } = &levels[&frame];
         let origin = origins[&frame];
-        result.layers.extend(level.layers.iter().cloned());
-        for id in &cache.levels[&frame].input.members {
-            let spot = origin + level.spots[id];
+        layout.layers.extend(level.layers.iter().cloned());
+        for &id in &input.members {
+            let spot = origin + level.spots[&id];
             let rect = Rect {
                 origin: direction.swap(spot),
-                size: size(*id),
+                size: size(id),
             };
-            result.nodes.insert(*id, rect);
-            if let Some(inner) = levels.get(&Some(*id)) {
-                origins.insert(Some(*id), spot);
+            layout.nodes.insert(id, rect);
+            if let Some(inner) = levels.get(&Some(id)) {
+                origins.insert(Some(id), spot);
                 let rect = Rect {
-                    size: direction.swap(inner.size),
+                    size: direction.swap(inner.level.size),
                     ..rect
                 };
-                result.frames.push((*id, rect));
+                layout.frames.push((id, rect));
             }
         }
     }
+    (layout, origins)
+}
 
-    // ノードの出口か入口。枠なら、その端の真ん中
-    let edge_of = |id: NodeId, end: bool| {
-        let frame = frame_of(id);
-        let spot = origins[&frame] + levels[&frame].spots[&id];
-        let size = match levels.get(&Some(id)) {
-            Some(level) => level.size,
-            None => direction.swap(size(id)),
+/// 枠ごとの配置をつないで、線の通る点を求める
+struct Tracer<'a> {
+    paths: &'a Paths,
+    levels: &'a Map<Option<NodeId>, Known>,
+    /// 枠の中の左上（横, 奥行き）
+    origins: Map<Option<NodeId>, Vec2>,
+    direction: Direction,
+}
+
+impl Tracer<'_> {
+    fn level(&self, frame: Option<NodeId>) -> (&Level, Vec2) {
+        (&self.levels[&frame].level, self.origins[&frame])
+    }
+
+    /// ノードの入口（始まりの端）か出口（終わりの端）の、横の位置と奥行き。枠なら、その端の真ん中
+    fn gate(&self, id: NodeId, exit: bool, size: impl Fn(NodeId) -> Vec2) -> (f32, f32) {
+        let (level, origin) = self.level(self.paths.frame_of(id));
+        let spot = origin + level.spots[&id];
+        let size = match self.levels.get(&Some(id)) {
+            Some(known) => known.level.size,
+            None => self.direction.swap(size(id)),
         };
-        (spot.x + size.x / 2., spot.y + if end { size.y } else { 0. })
-    };
-    for route in &routes {
+        let depth = if exit { size.y } else { 0. };
+        (spot.x + size.x / 2., spot.y + depth)
+    }
+
+    fn trace(&self, route: &Route, size: impl Fn(NodeId) -> Vec2) -> Vec<Vec2> {
         let (from, to) = route.ends();
-        let (a, b) = (&paths[&from], &paths[&to]);
-        let meet = route.meet;
+        let (a, b, meet) = (self.paths.of(from), self.paths.of(to), route.meet);
         let mut runs: Vec<Run> = Vec::new();
         // 内側から外へ出る。枠の口は、外の段の終わりまで 1 本につなぐ
-        let (mut across, mut start) = edge_of(from, true);
+        let (mut across, mut start) = self.gate(from, true, &size);
         for depth in (meet..a.len()).rev() {
-            let frame = level_at(from, depth);
-            let (level, origin) = (&levels[&frame], origins[&frame]);
+            let (level, origin) = self.level(self.paths.level_at(from, depth));
             let end = origin.y + level.bands[&a[depth]].1;
             runs.push(Run { across, start, end });
             let link = if depth == meet {
@@ -470,10 +608,9 @@ pub(crate) fn layout_cached<T, S: BuildHasher>(
         }
         // 入る側は、終わりから逆にたどる
         let mut tail: Vec<Run> = Vec::new();
-        let (mut across, mut end) = edge_of(to, false);
+        let (mut across, mut end) = self.gate(to, false, &size);
         for depth in (meet..b.len()).rev() {
-            let frame = level_at(to, depth);
-            let (level, origin) = (&levels[&frame], origins[&frame]);
+            let (level, origin) = self.level(self.paths.level_at(to, depth));
             let start = origin.y + level.bands[&b[depth]].0;
             tail.push(Run { across, start, end });
             if depth > meet {
@@ -487,18 +624,12 @@ pub(crate) fn layout_cached<T, S: BuildHasher>(
         runs.extend(tail.into_iter().rev());
         let points = runs.iter().flat_map(|run| {
             [
-                direction.swap(Vec2::new(run.across, run.start)),
-                direction.swap(Vec2::new(run.across, run.end)),
+                self.direction.swap(Vec2::new(run.across, run.start)),
+                self.direction.swap(Vec2::new(run.across, run.end)),
             ]
         });
-        result.edges.push(EdgePath {
-            parent: route.parent,
-            child: route.child,
-            points: points.collect(),
-            reversed: route.reversed,
-        });
+        points.collect()
     }
-    result
 }
 
 /// いちばん外の枠から、`id` 自身まで。枠の入れ子が輪になっていたら、枠に入れない
@@ -589,80 +720,35 @@ fn has_cycle(pairs: &[(NodeId, NodeId)]) -> bool {
 }
 
 /// 1 つの枠の中（か、いちばん外）を並べる。`links` は循環しない
-#[allow(clippy::too_many_arguments)]
 fn arrange(
-    members: &[NodeId],
-    links: &[Link],
-    size: impl Fn(NodeId) -> Vec2,
-    isolated: impl Fn(NodeId) -> bool,
-    is_frame: impl Fn(NodeId) -> bool,
-    root_order: impl Fn(NodeId) -> usize,
-    header: Option<Vec2>,
-    options: &LayoutOptions,
+    input: &Input,
+    sizes: &Sizes,
     rows: Option<Vec<Vec<usize>>>,
 ) -> (Level, Vec<Vec<usize>>) {
-    let (isolated, linked): (Vec<NodeId>, Vec<NodeId>) =
-        members.iter().copied().partition(|id| isolated(*id));
-    // 枠の外から入る口と、外へ出る口は、前後の段に置く
-    let first = usize::from(links.iter().any(|(from, _)| from.is_none()));
-    let depths = depths(&linked, links);
-    let count = linked.iter().map(|id| depths[id] + 1).max().unwrap_or(0);
-    let last = first + count;
-    let layer_count = last + usize::from(links.iter().any(|(_, to)| to.is_none()));
-
-    let mut slots: Vec<Slot> = Vec::new();
-    let mut index = Map::default();
-    for &id in &linked {
-        index.insert(id, slots.len());
-        slots.push(Slot {
-            node: Some(id),
-            layer: first + depths[&id],
-            size: size(id),
-            above: Vec::new(),
-            below: Vec::new(),
-        });
-    }
-    // 線ごとの、始まりから終わりまでに通るもの
-    let mut chains: Vec<(Link, Vec<usize>)> = Vec::new();
-    for &(from, to) in links {
-        let mut pass = |layer: usize| {
-            slots.push(Slot {
-                node: None,
-                layer,
-                size: Vec2::default(),
-                above: Vec::new(),
-                below: Vec::new(),
-            });
-            slots.len() - 1
+    let options = &input.options;
+    let mut linked: Vec<(NodeId, Vec2)> = Vec::new();
+    let mut isolated: Vec<(NodeId, Vec2)> = Vec::new();
+    let mut isolated_frames: Vec<(NodeId, Vec2)> = Vec::new();
+    for (i, (&id, &size)) in input.members.iter().zip(&sizes.nodes).enumerate() {
+        let group = match (input.isolated[i], sizes.frames[i]) {
+            (false, _) => &mut linked,
+            (true, false) => &mut isolated,
+            (true, true) => &mut isolated_frames,
         };
-        let start = from.map_or_else(|| pass(0), |id| index[&id]);
-        let end = to.map_or_else(|| pass(last), |id| index[&id]);
-        let (above, below) = (slots[start].layer, slots[end].layer);
-        let mut chain = vec![start];
-        for layer in above + 1..below {
-            chain.push(slots.len());
-            slots.push(Slot {
-                node: None,
-                layer,
-                size: Vec2::default(),
-                above: Vec::new(),
-                below: Vec::new(),
-            });
-        }
-        chain.push(end);
-        for pair in chain.windows(2) {
-            slots[pair[0]].below.push(pair[1]);
-            slots[pair[1]].above.push(pair[0]);
-        }
-        chains.push(((from, to), chain));
+        group.push((id, size));
     }
 
-    let mut roots: Vec<usize> = (0..linked.len())
-        .filter(|&i| slots[i].layer == first)
-        .collect();
-    roots.sort_by_key(|&i| (root_order(linked[i]), i));
-    let rows = rows.unwrap_or_else(|| order_rows(&slots, layer_count, first, &roots));
-    let mut across = place_across(&slots, &rows, options.node_gap);
+    let graph = Graph::new(&linked, &input.links);
+    let slots = &graph.slots;
+    let rows = rows.unwrap_or_else(|| {
+        // 深い枠の中では、ほかの枠に親があるものも、最初の段に来る。根の後に並べる
+        let place: Map<NodeId, usize> = input.roots.iter().copied().zip(0..).collect();
+        let mut roots: Vec<usize> = (0..linked.len()).collect();
+        roots.retain(|&i| slots[i].layer == graph.first);
+        roots.sort_by_key(|&i| (place.get(&linked[i].0).copied().unwrap_or(usize::MAX), i));
+        order_rows(slots, graph.layer_count, graph.first, &roots)
+    });
+    let mut across = place_across(slots, &rows, options.node_gap);
 
     // 左端を 0 にそろえる
     let left = (0..slots.len())
@@ -678,7 +764,7 @@ fn arrange(
     let mut depth = 0.;
     for (layer, row) in rows.iter().enumerate() {
         if layer > 0 {
-            let port = layer == first && first > 0 || layer == last;
+            let port = layer == graph.first && graph.first > 0 || layer == graph.last;
             depth += options.layer_gap * if port { 0.5 } else { 1. };
         }
         let thickness = row.iter().map(|&i| slots[i].size.y).fold(0., f32::max);
@@ -705,9 +791,9 @@ fn arrange(
             level.bands.insert(id, (start, start + thickness));
         }
     }
-    for (link, chain) in chains {
-        let passes = chain.into_iter().filter(|&i| slots[i].node.is_none());
-        let runs = passes.map(|i| {
+    for (link, chain) in &graph.chains {
+        let passes = chain.iter().filter(|&&i| slots[i].node.is_none());
+        let runs = passes.map(|&i| {
             let (start, thickness) = bands[slots[i].layer];
             Run {
                 across: across[i],
@@ -715,23 +801,21 @@ fn arrange(
                 end: start + thickness,
             }
         });
-        level.runs.insert(link, runs.collect());
+        level.runs.insert(*link, runs.collect());
     }
-    let (frames, nodes): (Vec<NodeId>, Vec<NodeId>) =
-        isolated.into_iter().partition(|id| is_frame(*id));
-    wrap(&mut level, &nodes, &size, options.node_gap);
-    for id in frames {
-        stack(&mut level, id, size(id), options.node_gap * 2.);
+    wrap(&mut level, &isolated, options.node_gap);
+    for (id, size) in isolated_frames {
+        stack(&mut level, id, size, options.node_gap * 2.);
     }
-    if let Some(header) = header {
+    if let Some(header) = sizes.header {
         enclose(&mut level, header, options);
     }
     (level, rows)
 }
 
 /// `nodes` を、図の後ろに、奥行きの向きへ折り返しながら並べる
-fn wrap(level: &mut Level, nodes: &[NodeId], size: impl Fn(NodeId) -> Vec2, gap: f32) {
-    let cell = nodes.iter().map(|id| size(*id));
+fn wrap(level: &mut Level, nodes: &[(NodeId, Vec2)], gap: f32) {
+    let cell = nodes.iter().map(|(_, size)| *size);
     let cell = cell.fold(Vec2::default(), |a, b| {
         Vec2::new(a.x.max(b.x), a.y.max(b.y))
     });
@@ -745,7 +829,7 @@ fn wrap(level: &mut Level, nodes: &[NodeId], size: impl Fn(NodeId) -> Vec2, gap:
         content.x + gap * 2.
     };
     let mut end = content;
-    for (i, id) in nodes.iter().enumerate() {
+    for (i, (id, size)) in nodes.iter().enumerate() {
         let (row, column) = ((i / count) as f32, (i % count) as f32);
         let center = Vec2::new(
             start + row * (cell.x + gap) + cell.x / 2.,
@@ -753,7 +837,7 @@ fn wrap(level: &mut Level, nodes: &[NodeId], size: impl Fn(NodeId) -> Vec2, gap:
         );
         level
             .spots
-            .insert(*id, Rect::from_center(center, size(*id)).origin);
+            .insert(*id, Rect::from_center(center, *size).origin);
         end.x = end.x.max(center.x + cell.x / 2.);
         end.y = end.y.max(center.y + cell.y / 2.);
     }
@@ -793,8 +877,8 @@ fn enclose(level: &mut Level, header: Vec2, options: &LayoutOptions) {
 }
 
 /// 先頭からの、いちばん長い道のり
-fn depths(members: &[NodeId], links: &[Link]) -> Map<NodeId, usize> {
-    let mut depths: Map<NodeId, usize> = members.iter().map(|id| (*id, 0)).collect();
+fn depths(members: &[(NodeId, Vec2)], links: &[Link]) -> Map<NodeId, usize> {
+    let mut depths: Map<NodeId, usize> = members.iter().map(|(id, _)| (*id, 0)).collect();
     let mut waiting = depths.clone();
     let mut after: Map<NodeId, Vec<NodeId>> = Map::default();
     for link in links {
@@ -803,7 +887,7 @@ fn depths(members: &[NodeId], links: &[Link]) -> Map<NodeId, usize> {
             *waiting.entry(to).or_default() += 1;
         }
     }
-    let mut ready: Vec<NodeId> = members.to_vec();
+    let mut ready: Vec<NodeId> = members.iter().map(|(id, _)| *id).collect();
     ready.retain(|id| waiting[id] == 0);
     while let Some(id) = ready.pop() {
         let depth = depths[&id];

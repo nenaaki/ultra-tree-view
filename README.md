@@ -119,7 +119,10 @@ Ctrl なしで別の親へ落とすと、**いまの親はすべて外れます*
 | `src/index.rs` | 見えるものを位置から探す索引 |
 | `src/drop.rs` | 落とす場所の判定 |
 | `src/motion.rs` | アニメーション |
-| `src/view.rs` | GPUI のビュー |
+| `src/view.rs` | GPUI のビュー（公開する操作と、画面での位置） |
+| `src/view/input.rs` | マウスとキーの操作 |
+| `src/view/element.rs` | ノードを測って置き、描く順を決める要素 |
+| `src/view/paint.rs` | 線・枠・目印を描く |
 | `examples/basic.rs` | デモ |
 | `examples/frames.rs` | 枠のデモと、大きな図の速さの計測（`-- 50000 150000 --measure`） |
 
