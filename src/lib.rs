@@ -7,12 +7,15 @@
 //! 使い方は `examples/basic.rs` と、枠は `examples/frames.rs` を参照。
 
 mod drop;
+mod hash;
+mod index;
 mod infer;
 mod layout;
 mod motion;
+mod order;
 mod tree;
 mod view;
 
 pub use layout::{Direction, EdgePath, Layout, LayoutOptions, Rect, Vec2, layout, layout_framed};
-pub use tree::{DropMode, LinkKind, NodeId, Placement, Tree, TreeError};
+pub use tree::{DropMode, LinkKind, NodeId, OnCycle, Placement, Tree, TreeError};
 pub use view::{EdgeFlow, EdgeLook, NodeSizing, NodeState, TreeEvent, TreeStyle, TreeView};

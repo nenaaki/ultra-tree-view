@@ -2,11 +2,11 @@
 //!
 //! ばね（行き過ぎない強さ）で動かすので、動いている途中で行き先が変わっても、速さが途切れない。
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::{SpringConfig, SpringState};
 
+use crate::hash::Map;
 use crate::layout::{Rect, Vec2};
 use crate::tree::NodeId;
 
@@ -40,6 +40,10 @@ impl Moving {
     }
 
     fn step(&mut self, seconds: f32) {
+        // 大きな図でも、開閉で動くのは一部なので、止まっているものは計算しない
+        if self.position() == self.target && self.x.velocity == 0. && self.y.velocity == 0. {
+            return;
+        }
         self.x = SPRING.step(self.x, self.target.x, seconds);
         self.y = SPRING.step(self.y, self.target.y, seconds);
         if self.settled() {
@@ -58,11 +62,11 @@ type Edge = (NodeId, NodeId);
 #[derive(Default)]
 pub(crate) struct Motion {
     /// ノードの真ん中
-    nodes: HashMap<NodeId, Moving>,
+    nodes: Map<NodeId, Moving>,
     /// 段をまたぐ線の、途中の通り道
-    bends: HashMap<Edge, Vec<Moving>>,
+    bends: Map<Edge, Vec<Moving>>,
     /// 枠の、左上と右下
-    frames: HashMap<NodeId, [Moving; 2]>,
+    frames: Map<NodeId, [Moving; 2]>,
     /// 止まっていないものがあるかもしれない
     active: bool,
     last: Option<Instant>,
@@ -72,7 +76,7 @@ impl Motion {
     /// ノードの行き先を決める。新しいノードは `appear` の返す位置（なければ行き先）から現れる
     pub fn aim_nodes(
         &mut self,
-        targets: &HashMap<NodeId, Vec2>,
+        targets: &Map<NodeId, Vec2>,
         appear: impl Fn(NodeId) -> Option<NodeId>,
     ) {
         self.active = true;
@@ -90,7 +94,7 @@ impl Motion {
     }
 
     /// 線の途中の行き先を決める。通る段の数が変わった線は、新しい形から始める
-    pub fn aim_bends(&mut self, targets: HashMap<Edge, Vec<Vec2>>) {
+    pub fn aim_bends(&mut self, targets: Map<Edge, Vec<Vec2>>) {
         let old = std::mem::take(&mut self.bends);
         for (edge, targets) in targets {
             let bends = match old.get(&edge) {
@@ -112,7 +116,7 @@ impl Motion {
         appear: impl Fn(&Self, NodeId) -> Option<Rect>,
     ) {
         self.active = true;
-        let mut frames = HashMap::new();
+        let mut frames = Map::default();
         for (id, rect) in targets {
             let corners = [rect.origin, rect.end()];
             let moving = match self.frames.get(id) {
@@ -209,7 +213,7 @@ mod tests {
     const ID: NodeId = NodeId(1);
 
     fn aim(motion: &mut Motion, x: f32) {
-        motion.aim_nodes(&HashMap::from([(ID, Vec2::new(x, 0.))]), |_| None);
+        motion.aim_nodes(&[(ID, Vec2::new(x, 0.))].into_iter().collect(), |_| None);
     }
 
     #[test]

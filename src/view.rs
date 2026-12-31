@@ -14,7 +14,9 @@ use gpui::{
 };
 
 use crate::drop::{DropTarget, Hint, drop_target};
-use crate::layout::{EdgePath, Layout, LayoutOptions, Rect, Vec2, layout_framed};
+use crate::hash::Map;
+use crate::index::Index;
+use crate::layout::{Cache, EdgePath, Layout, LayoutOptions, Rect, Vec2, layout_cached};
 use crate::motion::Motion;
 use crate::tree::{DropMode, NodeId, Placement, Tree};
 
@@ -24,6 +26,8 @@ const DRAG_START: f32 = 4.;
 const KEEP_VISIBLE: f32 = 48.;
 /// 親が図の後ろの側に来る線の付く位置を、真ん中からずらす量（ノードの幅や高さに対する割合）
 const AGAINST_SHIFT: f32 = 0.25;
+/// 位置から探すときに、線のいくつの区間をまとめて 1 つと数えるか
+const RUN: usize = 4;
 /// 画面でこれより小さい曲線は、直線で描く
 const SMOOTH: f32 = 12.;
 /// 見た目の同じ線を、1 度にまとめて描く数
@@ -124,6 +128,14 @@ pub enum EdgeFlow {
     /// 子から親へのものだけ。子のほうを親として見せる
     Backward,
     Both,
+}
+
+/// 強調しているもの。線をすべて調べるので、変わるまで取っておく
+struct Emphasis {
+    hovered: Option<NodeId>,
+    highlighted: Option<NodeId>,
+    id: Option<NodeId>,
+    relatives: HashMap<NodeId, Relation>,
 }
 
 /// 強調しているノードから見た、つながる相手
@@ -235,11 +247,16 @@ pub struct TreeView<T: 'static> {
     focus: FocusHandle,
 
     layout: Layout,
-    sizes: HashMap<NodeId, Vec2>,
+    /// 開閉で変わらない枠を、並べ直さないためのもの
+    layout_cache: Cache,
+    sizes: Map<NodeId, Vec2>,
     /// 構造か並べ方が変わり、配置を計算し直す必要がある
     dirty: bool,
     motion: Motion,
     animating: bool,
+    /// 止まっている間だけ持つ、線（`layout.edges` の番号）とノード（`tree.ids` の順）の位置
+    edge_index: Option<Index>,
+    node_index: Option<(Index, Vec<NodeId>)>,
     bounds: Bounds<Pixels>,
     /// 利用者が動かした量（画面のピクセル）
     pan: Vec2,
@@ -251,6 +268,7 @@ pub struct TreeView<T: 'static> {
     emerge: Option<NodeId>,
     hovered: Option<NodeId>,
     highlighted: Option<NodeId>,
+    emphasis: Option<Emphasis>,
     gesture: Gesture,
 }
 
@@ -284,10 +302,13 @@ impl<T: 'static> TreeView<T> {
             plain_color: None,
             focus: cx.focus_handle(),
             layout: Layout::default(),
-            sizes: HashMap::new(),
+            layout_cache: Cache::default(),
+            sizes: Map::default(),
             dirty: true,
             motion: Motion::default(),
             animating: false,
+            edge_index: None,
+            node_index: None,
             bounds: Bounds::default(),
             pan: Vec2::default(),
             zoom: 1.,
@@ -296,6 +317,7 @@ impl<T: 'static> TreeView<T> {
             emerge: None,
             hovered: None,
             highlighted: None,
+            emphasis: None,
             gesture: Gesture::Idle,
         }
     }
@@ -332,6 +354,7 @@ impl<T: 'static> TreeView<T> {
     /// ツリーにないノードへの線は描かないので、`update_tree` で一部だけを出すときも渡し直さなくてよい
     pub fn set_references(&mut self, references: Vec<(NodeId, NodeId)>, cx: &mut Context<Self>) {
         self.references = references;
+        self.emphasis = None;
         cx.notify();
     }
 
@@ -340,6 +363,7 @@ impl<T: 'static> TreeView<T> {
     /// 枠と、その中身の間の線は描かない
     pub fn set_frames(&mut self, homes: HashMap<NodeId, NodeId>, cx: &mut Context<Self>) {
         self.homes = homes;
+        self.emphasis = None;
         self.dirty = true;
         self.gesture = Gesture::Idle;
         cx.notify();
@@ -364,6 +388,8 @@ impl<T: 'static> TreeView<T> {
         cx: &mut Context<Self>,
     ) {
         self.looks = looks;
+        self.emphasis = None;
+        self.edge_index = None;
         cx.notify();
     }
 
@@ -507,12 +533,7 @@ impl<T: 'static> TreeView<T> {
     }
 
     /// 描く直前に、ノードの大きさをもとに配置し直し、動きを進める。`sizes` は、変わらなければ `None`
-    fn arrange(
-        &mut self,
-        sizes: Option<HashMap<NodeId, Vec2>>,
-        bounds: Bounds<Pixels>,
-        now: Instant,
-    ) {
+    fn arrange(&mut self, sizes: Option<Map<NodeId, Vec2>>, bounds: Bounds<Pixels>, now: Instant) {
         let first = self.sizes.is_empty();
         self.bounds = bounds;
         let old_offset = self.base() + self.pan;
@@ -521,12 +542,17 @@ impl<T: 'static> TreeView<T> {
         let changed = sizes.is_some();
         let old_sizes = match sizes {
             Some(sizes) => {
-                self.layout =
-                    layout_framed(&self.tree, &self.homes, |id| sizes[&id], &self.options);
+                self.layout = layout_cached(
+                    &self.tree,
+                    &self.homes,
+                    |id| sizes[&id],
+                    &self.options,
+                    &mut self.layout_cache,
+                );
                 self.dirty = false;
                 std::mem::replace(&mut self.sizes, sizes)
             }
-            None => HashMap::new(),
+            None => Map::default(),
         };
         let show = self.show.take();
         let kept = matches!(show, None | Some(Show::Fit));
@@ -542,7 +568,86 @@ impl<T: 'static> TreeView<T> {
         if changed {
             self.aim(&old_sizes);
         }
+        if changed {
+            self.emphasis = None;
+        }
         self.animating = self.motion.step(now);
+        if changed || self.animating {
+            self.edge_index = None;
+            self.node_index = None;
+        }
+        if !self.animating {
+            self.index();
+        }
+    }
+
+    /// 動きが止まったら、位置から探せるようにする
+    fn index(&mut self) {
+        if self.edge_index.is_none() {
+            let mut runs = Vec::new();
+            let mut points = Vec::new();
+            for (edge, i) in self.layout.edges.iter().zip(0..) {
+                points.clear();
+                points.extend(self.edge_points(edge).into_iter().flatten());
+                // 点が多いので、いくつかの区間をまとめて囲む
+                for start in (0..points.len().saturating_sub(1)).step_by(RUN) {
+                    let end = (start + RUN).min(points.len() - 1);
+                    let (low, high) = extent(points[start..=end].iter().copied());
+                    runs.push((low, high, i));
+                }
+            }
+            self.edge_index = Some(Index::new(runs.into_iter()));
+        }
+        if self.node_index.is_none() {
+            let ids: Vec<NodeId> = self.tree.ids().collect();
+            let areas = ids.iter().zip(0..).filter_map(|(id, i)| {
+                let rect = Rect::from_center(self.motion.node(*id)?, *self.sizes.get(id)?);
+                Some((rect.origin, rect.end(), i))
+            });
+            self.node_index = Some((Index::new(areas), ids));
+        }
+    }
+
+    /// 見えそうな線
+    fn visible_edges(&self) -> Vec<&EdgePath> {
+        match &self.edge_index {
+            Some(index) => {
+                let found = index.find(self.sight()).into_iter();
+                found.map(|i| &self.layout.edges[i as usize]).collect()
+            }
+            None => {
+                let edges = self.layout.edges.iter();
+                let seen = |edge: &&EdgePath| {
+                    let points = self.edge_points(edge);
+                    points.is_some_and(|points| self.touches_sight(points))
+                };
+                edges.filter(seen).collect()
+            }
+        }
+    }
+
+    /// `area` に触れそうなノードを、`tree.ids` の順に返す
+    fn nodes_near(&self, area: Rect) -> Vec<NodeId> {
+        match (&self.node_index, self.dragged()) {
+            (Some((index, ids)), None) => {
+                let found = index.find(area).into_iter();
+                found.map(|i| ids[i as usize]).collect()
+            }
+            // ドラッグ中のノードは、配置の位置にない
+            _ => self.tree.ids().collect(),
+        }
+    }
+
+    /// ビューに見えている範囲。線の太さの分だけ広げる
+    fn sight(&self) -> Rect {
+        let margin = Vec2::new(8., 8.);
+        let margin = scaled(margin, 1. / self.zoom);
+        let start = self.to_view(self.bounds.origin) - margin;
+        let end = self.to_view(self.bounds.bottom_right()) + margin;
+        Rect {
+            origin: start,
+            size: end - start,
+        }
     }
 
     fn show(&mut self, show: Show, old_offset: Vec2) {
@@ -590,7 +695,7 @@ impl<T: 'static> TreeView<T> {
     }
 
     /// 新しい配置を、動きの行き先にする。`old` は、前からあるノードの大きさ
-    fn aim(&mut self, old: &HashMap<NodeId, Vec2>) {
+    fn aim(&mut self, old: &Map<NodeId, Vec2>) {
         // 新しいノードは、前からある外側の枠か、親から現れる
         let outer = |id: NodeId| {
             let mut frame = self.homes.get(&id);
@@ -698,7 +803,7 @@ impl<T: 'static> TreeView<T> {
         }
     }
 
-    fn edge_points(&self, edge: &EdgePath) -> Option<Vec<Vec2>> {
+    fn edge_points<'a>(&'a self, edge: &'a EdgePath) -> Option<impl Iterator<Item = Vec2> + 'a> {
         // 親が図の後ろの側に来る線は、ふつうの線と付く位置を分ける
         let flow = self
             .looks
@@ -730,10 +835,9 @@ impl<T: 'static> TreeView<T> {
         Some(
             start
                 .iter()
-                .map(|p| *p + first)
+                .map(move |p| *p + first)
                 .chain(self.motion.bends(edge.parent, edge.child))
-                .chain(end.iter().map(|p| *p + last))
-                .collect(),
+                .chain(end.iter().map(move |p| *p + last)),
         )
     }
 
@@ -774,20 +878,16 @@ impl<T: 'static> TreeView<T> {
 
     /// 線の一部でも、ビューの中に見えそうか
     fn in_sight(&self, points: &[Vec2]) -> bool {
-        let range = |pick: fn(&Vec2) -> f32| {
-            points
-                .iter()
-                .map(pick)
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), v| {
-                    (low.min(v), high.max(v))
-                })
-        };
-        let ((left, right), (top, bottom)) = (range(|p| p.x), range(|p| p.y));
+        self.touches_sight(points.iter().copied())
+    }
+
+    fn touches_sight(&self, points: impl Iterator<Item = Vec2>) -> bool {
+        let (low, high) = extent(points);
         let (start, end) = (
             self.to_view(self.bounds.origin),
             self.to_view(self.bounds.bottom_right()),
         );
-        right >= start.x && left <= end.x && bottom >= start.y && top <= end.y
+        high.x >= start.x && low.x <= end.x && high.y >= start.y && low.y <= end.y
     }
 
     fn node_at(&self, position: Point<Pixels>) -> Option<NodeId> {
@@ -796,7 +896,12 @@ impl<T: 'static> TreeView<T> {
             return Some(*id);
         }
         // 重なっているときは、後から描いた（上に見える）ほう
-        self.tree.ids().filter(|id| self.hit(*id, position)).last()
+        let point = Rect {
+            origin: self.to_view(position),
+            size: Vec2::default(),
+        };
+        let nodes = self.nodes_near(point).into_iter();
+        nodes.rev().find(|id| self.hit(*id, position))
     }
 
     fn hit(&self, id: NodeId, position: Point<Pixels>) -> bool {
@@ -819,6 +924,21 @@ impl<T: 'static> TreeView<T> {
         };
         let hovered = self.hovered.filter(linked);
         hovered.or_else(|| self.highlighted.filter(linked))
+    }
+
+    /// 指しているものなどが変わっていれば、強調するものを決め直す
+    fn emphasize(&mut self) {
+        let key = (self.hovered, self.highlighted);
+        let known = self.emphasis.as_ref();
+        if known.is_none_or(|known| (known.hovered, known.highlighted) != key) {
+            let id = self.emphasized();
+            self.emphasis = Some(Emphasis {
+                hovered: self.hovered,
+                highlighted: self.highlighted,
+                id,
+                relatives: id.map_or_else(HashMap::new, |id| self.relatives(id)),
+            });
+        }
     }
 
     /// 縮めても読める大きさの、枠の見出し。外側の枠を優先し、重なるものは出さない
@@ -1217,10 +1337,11 @@ impl<T: 'static> Element for TreeElement<T> {
                 window.request_animation_frame();
             }
             view.headers = view.big_headers();
+            view.emphasize();
             let zoom = view.zoom;
             let simple = zoom < view.style.plain_zoom;
             let mut cards = Vec::new();
-            for id in view.tree.ids() {
+            for id in view.nodes_near(view.sight()) {
                 if view.headers.iter().any(|(header, _)| *header == id) {
                     continue;
                 }
@@ -1290,11 +1411,12 @@ impl<T: 'static> Element for TreeElement<T> {
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let view = self.view.read(cx);
-            let emphasized = view.emphasized();
+            let emphasis = view.emphasis.as_ref();
+            let emphasized = emphasis.and_then(|emphasis| emphasis.id);
+            let visible = view.visible_edges();
             let strong = move |view: &TreeView<T>, a: NodeId, b: NodeId| {
                 emphasized.is_none_or(|id| view.within(a, id) || view.within(b, id))
             };
-            let relatives = emphasized.map(|id| view.relatives(id));
             let mut labels = Vec::new();
             paint_frames(view, window);
             // 強調する線を、ほかの線の上に描く
@@ -1302,6 +1424,7 @@ impl<T: 'static> Element for TreeElement<T> {
                 paint_references(view, |a, b| strong(view, a, b) == pass, pass, window);
                 paint_edges(
                     view,
+                    &visible,
                     |a, b| strong(view, a, b) == pass,
                     emphasized,
                     pass,
@@ -1332,8 +1455,12 @@ impl<T: 'static> Element for TreeElement<T> {
                 window.with_rem_size(Some(rem * *zoom), |window| card.paint(window, cx));
             }
             let view = self.view.read(cx);
-            for (id, relation) in relatives.into_iter().flatten() {
-                paint_relative(view, id, relation, window);
+            let relatives = view
+                .emphasis
+                .iter()
+                .flat_map(|emphasis| &emphasis.relatives);
+            for (id, relation) in relatives {
+                paint_relative(view, *id, *relation, window);
             }
             // ノードの裏に隠れると、別のノードから出た線に見えるので、上に重ねる
             for &(from, to) in view.tree.cycle_links() {
@@ -1447,6 +1574,7 @@ type Stroke = (Hsla, Pixels, bool);
 /// 親子の線を描き、添える文字と位置を `labels` に足す。見た目の同じ線は、まとめて描く
 fn paint_edges<T>(
     view: &TreeView<T>,
+    edges: &[&EdgePath],
     pick: impl Fn(NodeId, NodeId) -> bool,
     emphasized: Option<NodeId>,
     strong: bool,
@@ -1454,16 +1582,14 @@ fn paint_edges<T>(
     window: &mut Window,
 ) {
     let mut groups: Vec<(Stroke, Vec<Vec<Vec2>>)> = Vec::new();
-    for edge in &view.layout.edges {
+    for &edge in edges {
         if !pick(edge.parent, edge.child) {
             continue;
         }
-        let Some(points) = view
-            .edge_points(edge)
-            .filter(|points| view.in_sight(points))
-        else {
+        let Some(points) = view.edge_points(edge) else {
             continue;
         };
+        let points: Vec<Vec2> = points.collect();
         let look = view.edge_look(edge);
         if strong && let Some(label) = look.label {
             labels.push((label_position(&points), label));
@@ -1527,6 +1653,17 @@ fn trace_edge<T>(view: &TreeView<T>, points: &[Vec2], path: &mut PathBuilder) {
         }
         pen = Some(pair[1]);
     }
+}
+
+/// 点をすべて囲む四角の、左上と右下
+fn extent(points: impl Iterator<Item = Vec2>) -> (Vec2, Vec2) {
+    let far = Vec2::new(f32::INFINITY, f32::INFINITY);
+    points.fold((far, scaled(far, -1.)), |(low, high), p| {
+        (
+            Vec2::new(low.x.min(p.x), low.y.min(p.y)),
+            Vec2::new(high.x.max(p.x), high.y.max(p.y)),
+        )
+    })
 }
 
 fn scaled(v: Vec2, ratio: f32) -> Vec2 {
@@ -2139,8 +2276,8 @@ mod tests {
                 let edge = edges
                     .iter()
                     .find(|e| (e.parent, e.child) == (parent, child));
-                let points = view.edge_points(edge.unwrap()).unwrap();
-                points[0].x - view.motion.node(parent).unwrap().x
+                let mut points = view.edge_points(edge.unwrap()).unwrap();
+                points.next().unwrap().x - view.motion.node(parent).unwrap().x
             };
             assert!(shift(a, x).abs() < 0.1);
             assert!((shift(b, z) - 180. * AGAINST_SHIFT).abs() < 0.1);
@@ -2156,5 +2293,60 @@ mod tests {
             assert_eq!(relatives.len(), 2);
             assert!(relatives.contains_key(&a) && relatives.contains_key(&b));
         });
+    }
+
+    #[gpui::test]
+    fn 止まっているときに探した線とノードは_すべて調べたのと同じ(
+        cx: &mut TestAppContext,
+    ) {
+        let (sample, cx) = open(auto(), cx);
+        sample.view.update(cx, |view, cx| {
+            view.update_tree(
+                |tree| {
+                    let ids: Vec<NodeId> = (0..300)
+                        .map(|_| tree.insert_root(size(px(80.), px(30.))))
+                        .collect();
+                    let links: Vec<_> = (0..500)
+                        .map(|i| (ids[i * 7 % 300], ids[(i * 13 + 5) % 300]))
+                        .collect();
+                    tree.link_all(&links, crate::OnCycle::Skip).unwrap();
+                },
+                cx,
+            );
+        });
+        for _ in 0..120 {
+            sample.frame(cx);
+        }
+        for zoom in [1., 0.3, 0.05] {
+            sample.view.update(cx, |view, cx| view.set_zoom(zoom, cx));
+            for step in 0..6 {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(300.), px(200.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(-150.), px(-60. * step as f32))),
+                    ..Default::default()
+                });
+                sample.view.update(cx, |view, _| {
+                    let look = |view: &TreeView<_>| {
+                        let edges = view.visible_edges().into_iter();
+                        // 索引は、曲がり角の内側を通るだけの線を省く
+                        let edges = edges.filter(|edge| {
+                            let points: Vec<Vec2> = view.edge_points(edge).unwrap().collect();
+                            points.windows(2).any(|pair| view.in_sight(pair))
+                        });
+                        let edges: Vec<_> = edges.map(|edge| (edge.parent, edge.child)).collect();
+                        let nodes = view.nodes_near(view.sight()).into_iter();
+                        let nodes: Vec<_> = nodes
+                            .filter(|id| view.visible_bounds(*id).is_some())
+                            .collect();
+                        (edges, nodes)
+                    };
+                    let found = look(view);
+                    let (edges, nodes) = (view.edge_index.take(), view.node_index.take());
+                    assert!(edges.is_some() && nodes.is_some());
+                    assert_eq!(found, look(view));
+                    (view.edge_index, view.node_index) = (edges, nodes);
+                });
+            }
+        }
     }
 }

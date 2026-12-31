@@ -11,9 +11,11 @@
 //! 計算の中では、段が進む向きを「奥行き」、段の中の並びの向きを「横」と呼ぶ。
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::hash::{BuildHasher, Hash};
+use std::rc::Rc;
 
+use crate::hash::{Map, Set};
 use crate::tree::{NodeId, Tree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -186,12 +188,44 @@ struct Level {
     /// 見出しと余白を含む大きさ
     size: Vec2,
     /// 並べたものの左上
-    spots: HashMap<NodeId, Vec2>,
+    spots: Map<NodeId, Vec2>,
     /// 並べたものがある段の、始まりと終わり
-    bands: HashMap<NodeId, (f32, f32)>,
+    bands: Map<NodeId, (f32, f32)>,
     /// 線の通り道。枠の外とつながる線では、枠の端の口も含む
-    runs: HashMap<Link, Vec<Run>>,
+    runs: Map<Link, Vec<Run>>,
     layers: Vec<Vec<NodeId>>,
+}
+
+/// 前の配置の、枠ごとの結果
+#[derive(Default)]
+pub(crate) struct Cache {
+    levels: Map<Option<NodeId>, Known>,
+}
+
+struct Known {
+    input: Input,
+    sizes: Sizes,
+    level: Rc<Level>,
+    /// 段ごとの並び（通り道も含む番号）
+    rows: Vec<Vec<usize>>,
+}
+
+/// 並び順を決めるもの
+#[derive(PartialEq)]
+struct Input {
+    members: Vec<NodeId>,
+    links: Vec<Link>,
+    isolated: Vec<bool>,
+    roots: Vec<NodeId>,
+    options: LayoutOptions,
+}
+
+/// 並び順には効かず、位置だけを変えるもの
+#[derive(PartialEq)]
+struct Sizes {
+    nodes: Vec<Vec2>,
+    frames: Vec<bool>,
+    header: Option<Vec2>,
 }
 
 /// 線を、枠の入れ子に沿ってどう通すか
@@ -233,12 +267,23 @@ pub fn layout_framed<T>(
     size: impl Fn(NodeId) -> Vec2,
     options: &LayoutOptions,
 ) -> Layout {
+    layout_cached(tree, homes, size, options, &mut Cache::default())
+}
+
+/// [`layout_framed`] と同じ結果を、中身の変わらない枠では `cache` にある前の結果を使って求める
+pub(crate) fn layout_cached<T, S: BuildHasher>(
+    tree: &Tree<T>,
+    homes: &HashMap<NodeId, NodeId, S>,
+    size: impl Fn(NodeId) -> Vec2,
+    options: &LayoutOptions,
+    cache: &mut Cache,
+) -> Layout {
     let direction = options.direction;
     // 外側の枠から、自分まで
-    let paths: HashMap<NodeId, Vec<NodeId>> =
+    let paths: Map<NodeId, Vec<NodeId>> =
         tree.ids().map(|id| (id, path(tree, homes, id))).collect();
     let frame_of = |id: NodeId| paths[&id].iter().rev().nth(1).copied();
-    let mut members: HashMap<Option<NodeId>, Vec<NodeId>> = HashMap::new();
+    let mut members: Map<Option<NodeId>, Vec<NodeId>> = Map::default();
     for id in tree.ids() {
         members.entry(frame_of(id)).or_default().push(id);
     }
@@ -266,9 +311,9 @@ pub fn layout_framed<T>(
         );
         (level_at(route.parent, route.meet), pair)
     }));
-    let mut links: HashMap<Option<NodeId>, Vec<Link>> = HashMap::new();
-    let mut known = HashSet::new();
-    let mut busy: HashSet<NodeId> = HashSet::new();
+    let mut links: Map<Option<NodeId>, Vec<Link>> = Map::default();
+    let mut known = Set::default();
+    let mut busy: Set<NodeId> = Set::default();
     for route in &mut routes {
         let pair = (
             paths[&route.parent][route.meet],
@@ -299,27 +344,67 @@ pub fn layout_framed<T>(
     // 内側の枠から大きさを決める
     let mut frames: Vec<NodeId> = members.keys().flatten().copied().collect();
     frames.sort_by_key(|id| (std::cmp::Reverse(paths[id].len()), *id));
-    let root_order: HashMap<NodeId, usize> = tree.roots().iter().copied().zip(0..).collect();
-    let mut levels: HashMap<Option<NodeId>, Level> = HashMap::new();
+    let root_order: Map<NodeId, usize> = tree.roots().iter().copied().zip(0..).collect();
+    let mut old = std::mem::take(&mut cache.levels);
+    let mut levels: Map<Option<NodeId>, Rc<Level>> = Map::default();
     for frame in frames.iter().copied().map(Some).chain([None]) {
-        let level = arrange(
-            members.get(&frame).map_or(&[], Vec::as_slice),
-            links.get(&frame).map_or(&[], Vec::as_slice),
-            |id| match levels.get(&Some(id)) {
-                Some(level) => level.size,
-                None => direction.swap(size(id)),
-            },
-            |id| options.wrap_isolated && !busy.contains(&id),
-            |id| levels.contains_key(&Some(id)),
-            |id| root_order.get(&id).copied().unwrap_or(usize::MAX),
-            frame.map(&size),
-            options,
-        );
+        let members = members.remove(&frame).unwrap_or_default();
+        let links = links.remove(&frame).unwrap_or_default();
+        let level_size = |id: NodeId| match levels.get(&Some(id)) {
+            Some(level) => level.size,
+            None => direction.swap(size(id)),
+        };
+        let isolated = |id: NodeId| options.wrap_isolated && !busy.contains(&id);
+        let is_frame = |id: NodeId| levels.contains_key(&Some(id));
+        let root_order = |id: NodeId| root_order.get(&id).copied().unwrap_or(usize::MAX);
+
+        // 根の並びは、この中での前後だけが効く
+        let mut roots = members.clone();
+        roots.retain(|id| root_order(*id) != usize::MAX);
+        roots.sort_by_key(|id| root_order(*id));
+        let input = Input {
+            isolated: members.iter().map(|id| isolated(*id)).collect(),
+            roots,
+            links,
+            members,
+            options: *options,
+        };
+        let sizes = Sizes {
+            nodes: input.members.iter().map(|id| level_size(*id)).collect(),
+            frames: input.members.iter().map(|id| is_frame(*id)).collect(),
+            header: frame.map(&size),
+        };
+        let (level, rows) = match old.remove(&frame) {
+            Some(old) if old.input == input && old.sizes == sizes => (old.level, old.rows),
+            old => {
+                // 大きさだけが変わったのなら、並び順は変わらない
+                let rows = old.filter(|old| old.input == input).map(|old| old.rows);
+                let (level, rows) = arrange(
+                    &input.members,
+                    &input.links,
+                    level_size,
+                    isolated,
+                    is_frame,
+                    root_order,
+                    sizes.header,
+                    options,
+                    rows,
+                );
+                (Rc::new(level), rows)
+            }
+        };
+        let known = Known {
+            input,
+            sizes,
+            level: level.clone(),
+            rows,
+        };
+        cache.levels.insert(frame, known);
         levels.insert(frame, level);
     }
 
     // 外側から位置を決める
-    let mut origins: HashMap<Option<NodeId>, Vec2> = HashMap::from([(None, Vec2::default())]);
+    let mut origins: Map<Option<NodeId>, Vec2> = [(None, Vec2::default())].into_iter().collect();
     let mut result = Layout {
         size: direction.swap(levels[&None].size),
         ..Layout::default()
@@ -331,7 +416,7 @@ pub fn layout_framed<T>(
         let level = &levels[&frame];
         let origin = origins[&frame];
         result.layers.extend(level.layers.iter().cloned());
-        for id in members.get(&frame).into_iter().flatten() {
+        for id in &cache.levels[&frame].input.members {
             let spot = origin + level.spots[id];
             let rect = Rect {
                 origin: direction.swap(spot),
@@ -417,7 +502,11 @@ pub fn layout_framed<T>(
 }
 
 /// いちばん外の枠から、`id` 自身まで。枠の入れ子が輪になっていたら、枠に入れない
-fn path<T>(tree: &Tree<T>, homes: &HashMap<NodeId, NodeId>, id: NodeId) -> Vec<NodeId> {
+fn path<T, S: BuildHasher>(
+    tree: &Tree<T>,
+    homes: &HashMap<NodeId, NodeId, S>,
+    id: NodeId,
+) -> Vec<NodeId> {
     let mut path = vec![id];
     let mut last = id;
     while let Some(&frame) = homes.get(&last).filter(|frame| tree.contains(**frame)) {
@@ -435,9 +524,9 @@ fn path<T>(tree: &Tree<T>, homes: &HashMap<NodeId, NodeId>, id: NodeId) -> Vec<N
 /// 本数の多い向きを優先し、逆に描くつながりを返す
 fn backward(
     links: impl Iterator<Item = (Option<NodeId>, (NodeId, NodeId))>,
-) -> HashSet<(NodeId, NodeId)> {
+) -> Set<(NodeId, NodeId)> {
     // 枠ごとの、組の本数（渡した順）
-    let mut counts: HashMap<(NodeId, NodeId), usize> = HashMap::new();
+    let mut counts: Map<(NodeId, NodeId), usize> = Map::default();
     let mut levels: BTreeMap<Option<NodeId>, Vec<(NodeId, NodeId)>> = BTreeMap::new();
     for (level, (a, b)) in links {
         if !counts.contains_key(&(a, b)) && !counts.contains_key(&(b, a)) {
@@ -446,7 +535,7 @@ fn backward(
         *counts.entry((a, b)).or_default() += 1;
     }
     let count = |a, b| counts.get(&(a, b)).copied().unwrap_or(0);
-    let mut backward = HashSet::new();
+    let mut backward = Set::default();
     for mut pairs in levels.into_values() {
         for pair in &mut pairs {
             if count(pair.1, pair.0) > count(pair.0, pair.1) {
@@ -456,7 +545,7 @@ fn backward(
         if has_cycle(&pairs) {
             // 多いものから決め、循環するものは逆にする
             pairs.sort_by_key(|&(a, b)| std::cmp::Reverse(count(a, b) + count(b, a)));
-            let mut after: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+            let mut after: Map<NodeId, Vec<NodeId>> = Map::default();
             for pair in &mut pairs {
                 if reaches(&after, pair.1, pair.0) {
                     *pair = (pair.1, pair.0);
@@ -475,8 +564,8 @@ fn backward(
 }
 
 fn has_cycle(pairs: &[(NodeId, NodeId)]) -> bool {
-    let mut after: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-    let mut waiting: HashMap<NodeId, usize> = HashMap::new();
+    let mut after: Map<NodeId, Vec<NodeId>> = Map::default();
+    let mut waiting: Map<NodeId, usize> = Map::default();
     for &(a, b) in pairs {
         after.entry(a).or_default().push(b);
         waiting.entry(a).or_default();
@@ -510,7 +599,8 @@ fn arrange(
     root_order: impl Fn(NodeId) -> usize,
     header: Option<Vec2>,
     options: &LayoutOptions,
-) -> Level {
+    rows: Option<Vec<Vec<usize>>>,
+) -> (Level, Vec<Vec<usize>>) {
     let (isolated, linked): (Vec<NodeId>, Vec<NodeId>) =
         members.iter().copied().partition(|id| isolated(*id));
     // 枠の外から入る口と、外へ出る口は、前後の段に置く
@@ -521,7 +611,7 @@ fn arrange(
     let layer_count = last + usize::from(links.iter().any(|(_, to)| to.is_none()));
 
     let mut slots: Vec<Slot> = Vec::new();
-    let mut index = HashMap::new();
+    let mut index = Map::default();
     for &id in &linked {
         index.insert(id, slots.len());
         slots.push(Slot {
@@ -571,7 +661,7 @@ fn arrange(
         .filter(|&i| slots[i].layer == first)
         .collect();
     roots.sort_by_key(|&i| (root_order(linked[i]), i));
-    let rows = order_rows(&slots, layer_count, first, &roots);
+    let rows = rows.unwrap_or_else(|| order_rows(&slots, layer_count, first, &roots));
     let mut across = place_across(&slots, &rows, options.node_gap);
 
     // 左端を 0 にそろえる
@@ -636,7 +726,7 @@ fn arrange(
     if let Some(header) = header {
         enclose(&mut level, header, options);
     }
-    level
+    (level, rows)
 }
 
 /// `nodes` を、図の後ろに、奥行きの向きへ折り返しながら並べる
@@ -703,10 +793,10 @@ fn enclose(level: &mut Level, header: Vec2, options: &LayoutOptions) {
 }
 
 /// 先頭からの、いちばん長い道のり
-fn depths(members: &[NodeId], links: &[Link]) -> HashMap<NodeId, usize> {
-    let mut depths: HashMap<NodeId, usize> = members.iter().map(|id| (*id, 0)).collect();
+fn depths(members: &[NodeId], links: &[Link]) -> Map<NodeId, usize> {
+    let mut depths: Map<NodeId, usize> = members.iter().map(|id| (*id, 0)).collect();
     let mut waiting = depths.clone();
-    let mut after: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut after: Map<NodeId, Vec<NodeId>> = Map::default();
     for link in links {
         if let (Some(from), Some(to)) = *link {
             after.entry(from).or_default().push(to);
@@ -744,7 +834,7 @@ fn order_rows(
     }
     if first > 0 {
         // 入口は、行き先の段と並びの順にそろえる
-        let place: HashMap<usize, usize> = roots.iter().copied().zip(0..).collect();
+        let place: Map<usize, usize> = roots.iter().copied().zip(0..).collect();
         members[0].sort_by_key(|&i| {
             let mut to = slots[i].below[0];
             while slots[to].node.is_none() {
@@ -809,15 +899,15 @@ fn order_row(
     rank: &[f32],
     fixed: &[usize],
 ) -> Vec<usize> {
-    let mut first: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut first: Map<usize, (usize, usize)> = Map::default();
     // 前後の約束（先 → 後）
-    let mut after: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut waiting: HashMap<usize, usize> = members.iter().map(|&i| (i, 0)).collect();
+    let mut after: Map<usize, Vec<usize>> = Map::default();
+    let mut waiting: Map<usize, usize> = members.iter().map(|&i| (i, 0)).collect();
     for pair in fixed.windows(2) {
         after.entry(pair[0]).or_default().push(pair[1]);
         *waiting.entry(pair[1]).or_default() += 1;
     }
-    let fixed: HashMap<usize, usize> = fixed.iter().copied().zip(0..).collect();
+    let fixed: Map<usize, usize> = fixed.iter().copied().zip(0..).collect();
     for (position, &parent) in above.iter().enumerate() {
         for (order, &child) in slots[parent].below.iter().enumerate() {
             first.entry(child).or_insert((position, order));
@@ -863,8 +953,8 @@ fn order_row(
 }
 
 /// 前後の約束をたどって、`from` から `to` に着くか
-fn reaches<K: Copy + Eq + Hash>(after: &HashMap<K, Vec<K>>, from: K, to: K) -> bool {
-    let mut seen = HashSet::new();
+fn reaches<K: Copy + Eq + Hash>(after: &Map<K, Vec<K>>, from: K, to: K) -> bool {
+    let mut seen = Set::default();
     let mut stack = vec![from];
     while let Some(i) = stack.pop() {
         if i == to {
@@ -879,56 +969,78 @@ fn reaches<K: Copy + Eq + Hash>(after: &HashMap<K, Vec<K>>, from: K, to: K) -> b
 
 /// 横の位置（真ん中）を決める
 fn place_across(slots: &[Slot], rows: &[Vec<usize>], gap: f32) -> Vec<f32> {
-    let mut across = vec![0.; slots.len()];
+    // 何度もならすので、段の順に詰め直して、続けて読めるようにする
+    let order: Vec<usize> = rows.iter().flatten().copied().collect();
+    let mut place = vec![0; slots.len()];
+    for (position, &i) in order.iter().enumerate() {
+        place[i] = position;
+    }
+    // 前後の段のつながる先を、まとめて 1 本に並べる（`above` の後に `below`）
+    let mut near: Vec<usize> = Vec::new();
+    let mut ends: Vec<(usize, usize, usize)> = Vec::with_capacity(order.len());
+    for &i in &order {
+        let start = near.len();
+        near.extend(slots[i].above.iter().map(|&j| place[j]));
+        let middle = near.len();
+        near.extend(slots[i].below.iter().map(|&j| place[j]));
+        ends.push((start, middle, near.len()));
+    }
+
     // 段の先頭からの、詰めて並べたときの位置
-    let mut packed = vec![0.; slots.len()];
+    let mut packed = Vec::with_capacity(order.len());
     for row in rows {
         let mut x = 0.;
         for &i in row {
-            packed[i] = x + slots[i].size.x / 2.;
-            across[i] = packed[i];
+            packed.push(x + slots[i].size.x / 2.);
             x += slots[i].size.x + gap;
         }
     }
+    let mut across = packed.clone();
+    let mut start = 0;
+    let ranges = rows.iter().map(|row| {
+        start += row.len();
+        start - row.len()..start
+    });
+    let ranges: Vec<std::ops::Range<usize>> = ranges.collect();
 
-    let settle = |across: &mut [f32], row: &[usize], up: bool, down: bool| {
-        let wanted: Vec<f32> = row
-            .iter()
-            .map(|&i| {
-                let above = slots[i].above.iter().filter(|_| up);
-                let below = slots[i].below.iter().filter(|_| down);
-                let (sum, count) = above
-                    .chain(below)
-                    .fold((0., 0), |(sum, count), &j| (sum + across[j], count + 1));
-                let center = if count == 0 {
-                    across[i]
-                } else {
-                    sum / count as f32
-                };
-                center - packed[i]
-            })
-            .collect();
-        for (&i, shift) in row.iter().zip(non_decreasing(&wanted)) {
+    let mut wanted = Vec::new();
+    let mut settle = |across: &mut [f32], row: &std::ops::Range<usize>, up: bool, down: bool| {
+        wanted.clear();
+        wanted.extend(row.clone().map(|i| {
+            let (start, middle, end) = ends[i];
+            let near = &near[if up { start } else { middle }..if down { end } else { middle }];
+            let center = if near.is_empty() {
+                across[i]
+            } else {
+                near.iter().map(|&j| across[j]).sum::<f32>() / near.len() as f32
+            };
+            center - packed[i]
+        }));
+        for (i, shift) in row.clone().zip(non_decreasing(&wanted)) {
             across[i] = packed[i] + shift;
         }
     };
     let rounds = (ROUNDS * SETTLED / slots.len().max(1)).clamp(4, ROUNDS);
     for _ in 0..rounds {
-        rows.iter()
+        ranges
+            .iter()
             .for_each(|row| settle(&mut across, row, true, false));
-        rows.iter()
+        ranges
+            .iter()
             .rev()
             .for_each(|row| settle(&mut across, row, false, true));
     }
     // 仕上げに、上下の両方とのつりあいをとる
     for _ in 0..rounds {
-        rows.iter()
+        ranges
+            .iter()
             .for_each(|row| settle(&mut across, row, true, true));
-        rows.iter()
+        ranges
+            .iter()
             .rev()
             .for_each(|row| settle(&mut across, row, true, true));
     }
-    across
+    place.into_iter().map(|position| across[position]).collect()
 }
 
 /// 減らない並びのうち、`values` との差の 2 乗の合計がいちばん小さいもの。
@@ -1384,6 +1496,55 @@ mod tests {
                 result.edges.len(),
                 start.elapsed()
             );
+        }
+    }
+
+    #[test]
+    fn 前の結果を使っても_はじめから並べたのと同じ() {
+        let mut random = Random(11);
+        let (all, homes) = framed(&mut random, 120, 200);
+        let mut frames: Vec<NodeId> = homes.values().copied().collect();
+        frames.sort();
+        frames.dedup();
+        let mut closed: Vec<NodeId> = Vec::new();
+        let mut cache = Cache::default();
+        for round in 0..80 {
+            // 枠を 1 つ開閉し、閉じた枠の中のものは、その枠に束ねる
+            let frame = frames[random.below(frames.len())];
+            match closed.iter().position(|id| *id == frame) {
+                Some(i) => drop(closed.remove(i)),
+                None => closed.push(frame),
+            }
+            let shown = |id: NodeId| {
+                let (mut shown, mut at) = (id, id);
+                while let Some(&home) = homes.get(&at) {
+                    if closed.contains(&home) {
+                        shown = home;
+                    }
+                    at = home;
+                }
+                shown
+            };
+            let mut tree = all.unlinked(all.ids().filter(|id| shown(*id) == *id));
+            for from in all.ids() {
+                for &to in all.children(from) {
+                    let (from, to) = (shown(from), shown(to));
+                    if from != to {
+                        let _ = tree.link(from, to);
+                    }
+                }
+            }
+            let homes = homes.iter().filter(|(id, _)| tree.contains(**id));
+            let homes: HashMap<NodeId, NodeId> = homes.map(|(a, b)| (*a, *b)).collect();
+            let options = LayoutOptions {
+                wrap_isolated: true,
+                node_gap: if round < 60 { 10. } else { 14. },
+                ..LayoutOptions::default()
+            };
+            // 大きさも、ときどき変える
+            let size = |id: NodeId| Vec2::new(100. + ((id.0 + round / 9) % 3) as f32 * 20., 40.);
+            let cached = layout_cached(&tree, &homes, size, &options, &mut cache);
+            assert_eq!(cached, layout_framed(&tree, &homes, size, &options));
         }
     }
 }

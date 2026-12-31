@@ -1,7 +1,7 @@
 //! 枠をその場で開閉するデモ。大きな図の速さも測れる。
 //!
 //! - `cargo run --release --example frames`
-//! - `cargo run --release --example frames -- 10000 --measure`（1 万ノードで 1 コマの間隔を測って終わる）
+//! - `cargo run --release --example frames -- 50000 150000 --measure`（5 万ノード・15 万本で 1 コマの間隔を測って終わる）
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use ultra_tree_view::{
-    Direction, LayoutOptions, NodeId, NodeSizing, NodeState, Tree, TreeEvent, TreeView,
+    Direction, LayoutOptions, NodeId, NodeSizing, NodeState, OnCycle, Tree, TreeEvent, TreeView,
 };
 
 /// 1 つの枠に入れるものの数
@@ -38,7 +38,7 @@ struct Demo {
 }
 
 impl Demo {
-    fn new(count: usize, cx: &mut Context<Self>) -> Self {
+    fn new(count: usize, link_count: usize, cx: &mut Context<Self>) -> Self {
         let mut all = Tree::new();
         let mut homes = HashMap::new();
         let mut boxes = Vec::new();
@@ -75,7 +75,7 @@ impl Demo {
             }
         }
         // 多くは同じ箱の中で、ときどき遠くとつながる
-        let links = (0..count).filter_map(|_| {
+        let links = (0..link_count).filter_map(|_| {
             let a = below(count);
             let b = if below(6) == 0 {
                 below(count)
@@ -101,11 +101,7 @@ impl Demo {
             if let TreeEvent::Clicked(id) = *event
                 && demo.boxes.contains(&id)
             {
-                if !demo.open.remove(&id) {
-                    demo.open.insert(id);
-                }
-                demo.show(cx);
-                demo.view.update(cx, |view, cx| view.keep_still(id, cx));
+                demo.toggle(id, cx);
             }
         });
         let mut demo = Self {
@@ -139,17 +135,13 @@ impl Demo {
         // 番号は `all` のものを使う
         let mut tree = self.all.unlinked(ids);
         let mut known = HashSet::new();
-        for &(from, to) in &self.links {
-            let (from, to) = (shown(from), shown(to));
-            if from != to
-                && !known.contains(&(to, from))
-                && known.insert((from, to))
-                && tree.link(from, to).is_err()
-            {
-                // ほかの箱を通って戻るときは、逆向きにつなぐ
-                let _ = tree.link(to, from);
-            }
-        }
+        let links = self.links.iter().map(|&(a, b)| (shown(a), shown(b)));
+        let links =
+            links.filter(|&(a, b)| a != b && !known.contains(&(b, a)) && known.insert((a, b)));
+        let links: Vec<(NodeId, NodeId)> = links.collect();
+        // ほかの箱を通って戻るときは、逆向きにつなぐ
+        tree.link_all(&links, OnCycle::Reverse)
+            .expect("図にあるノードをつなぐ");
         let homes = self.homes.iter().map(|(a, b)| (*a, *b));
         let homes = homes.filter(|(id, _)| tree.contains(*id)).collect();
         let colors = self.boxes.iter().filter_map(|id| {
@@ -162,6 +154,14 @@ impl Demo {
             view.set_frames(homes, cx);
             view.set_frame_colors(colors, cx);
         });
+    }
+
+    fn toggle(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if !self.open.remove(&id) {
+            self.open.insert(id);
+        }
+        self.show(cx);
+        self.view.update(cx, |view, cx| view.keep_still(id, cx));
     }
 
     fn open_all(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -245,7 +245,7 @@ struct Scene {
     zoom: Option<f32>,
 }
 
-const SCENES: [Scene; 4] = [
+const SCENES: [Scene; 6] = [
     Scene {
         name: "全部開き、縮めて全体を出す（動いている間）",
         prepare: |demo, cx| demo.open_all(true, cx),
@@ -265,6 +265,23 @@ const SCENES: [Scene; 4] = [
         name: "元の大きさ",
         prepare: |_, _| {},
         zoom: Some(1.),
+    },
+    Scene {
+        name: "元の大きさで、箱の線を濃く見せる",
+        prepare: |demo, cx| {
+            let id = demo.boxes.first().copied();
+            demo.view.update(cx, |view, cx| view.highlight(id, cx));
+        },
+        zoom: None,
+    },
+    Scene {
+        name: "元の大きさで、箱を 1 つ閉じる（動いている間）",
+        prepare: |demo, cx| {
+            if let Some(&id) = demo.boxes.get(1) {
+                demo.toggle(id, cx);
+            }
+        },
+        zoom: None,
     },
 ];
 
@@ -298,9 +315,9 @@ fn measure(
         let first = sorted[0];
         sorted.sort();
         println!(
-            "{}: 最初の 1 コマ {:.0?}・中央 {:.1?}・遅いほうから 5% {:.1?}",
+            "{}: 最初の 1 コマ {} ms・中央 {:.1?}・遅いほうから 5% {:.1?}",
             SCENES[scene].name,
-            first,
+            first.as_millis(),
             sorted[sorted.len() / 2],
             sorted[sorted.len() * 95 / 100],
         );
@@ -313,7 +330,9 @@ fn measure(
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let count = args.iter().find_map(|arg| arg.parse().ok()).unwrap_or(400);
+    let mut numbers = args.iter().filter_map(|arg| arg.parse().ok());
+    let count = numbers.next().unwrap_or(400);
+    let link_count = numbers.next().unwrap_or(count);
     let measuring = args.iter().any(|arg| arg == "--measure");
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.), px(760.)), cx);
@@ -326,7 +345,7 @@ fn main() {
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
-            let demo = cx.new(|cx| Demo::new(count, cx));
+            let demo = cx.new(|cx| Demo::new(count, link_count, cx));
             if measuring {
                 let demo = demo.clone();
                 window.on_next_frame(move |window, cx| {

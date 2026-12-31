@@ -83,7 +83,7 @@ fn reaches(children: &[Vec<usize>], group: &[usize], from: usize, to: usize) -> 
 }
 
 /// 互いにたどり着けるもの（循環）どうしに、同じ番号を付ける
-fn groups(next: &[Vec<usize>], previous: &[Vec<usize>]) -> Vec<usize> {
+pub(crate) fn groups(next: &[Vec<usize>], previous: &[Vec<usize>]) -> Vec<usize> {
     // 行きがけにたどり、終わった順に並べる
     let mut finished = Vec::with_capacity(next.len());
     let mut seen = vec![false; next.len()];

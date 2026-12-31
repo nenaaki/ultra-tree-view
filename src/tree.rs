@@ -4,14 +4,26 @@
 //!
 //! 親ごとに子の並び順を持ち、親のないノード（根）にも並び順がある。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use crate::infer::infer_parents;
+use crate::infer::{groups, infer_parents};
+use crate::order::Order;
 
 /// ノードの番号。[`Tree`] が振り、消しても使い回さない
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub(crate) u64);
+
+/// [`Tree::link_all`] で、つなぐと循環するものの扱い
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnCycle {
+    /// つながない
+    Skip,
+    /// 逆向きの親子にする（必ず循環しない）。自分へのつながりは、つながない
+    Reverse,
+    /// 循環を閉じるつながり（[`Tree::cycle_links`]）にする
+    Connect,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeError {
@@ -230,6 +242,64 @@ impl<T> Tree<T> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// つながり（親, 子）をまとめて足し、つなぐと循環するものを返す。
+    ///
+    /// 結果は [`Tree::link`] を前から順に呼ぶのと同じで、本数が多いときはずっと速い
+    pub fn link_all(
+        &mut self,
+        links: &[(NodeId, NodeId)],
+        on_cycle: OnCycle,
+    ) -> Result<Vec<(NodeId, NodeId)>, TreeError> {
+        for &(parent, child) in links {
+            self.check(parent)?;
+            self.check(child)?;
+        }
+        let ids: Vec<NodeId> = self.ids().collect();
+        let index: HashMap<NodeId, usize> = ids.iter().copied().zip(0..).collect();
+        let mut known: HashSet<(usize, usize)> = HashSet::new();
+        let (mut next, mut previous) = (vec![Vec::new(); ids.len()], vec![Vec::new(); ids.len()]);
+        let old = ids.iter().zip(0..);
+        let old = old.flat_map(|(id, i)| self.children(*id).iter().map(move |child| (i, child)));
+        let old: Vec<(usize, usize)> = old.map(|(i, child)| (i, index[child])).collect();
+        let new: Vec<(usize, usize)> = links.iter().map(|(a, b)| (index[a], index[b])).collect();
+        known.extend(&old);
+        for &(from, to) in old.iter().chain(&new) {
+            next[from].push(to);
+            previous[to].push(from);
+        }
+        // すべて足しても互いにたどり着けないものの間では、循環しない
+        let group = groups(&next, &previous);
+        let inside = old.iter().copied().filter(|(a, b)| group[*a] == group[*b]);
+        let mut order = Order::new(ids.len(), inside);
+        let mut cycles: HashSet<(NodeId, NodeId)> = self.cycles.iter().copied().collect();
+        let mut closing = Vec::new();
+        for (from, to) in new {
+            if known.contains(&(from, to)) {
+                continue;
+            }
+            let link = (ids[from], ids[to]);
+            let (from, to) = if group[from] != group[to] || order.insert(from, to) {
+                (from, to)
+            } else {
+                closing.push(link);
+                if on_cycle == OnCycle::Connect && cycles.insert(link) {
+                    self.cycles.push(link);
+                }
+                // `to` から `from` へはもう着くので、逆向きを足しても並びは変わらない
+                if on_cycle != OnCycle::Reverse || from == to || known.contains(&(to, from)) {
+                    continue;
+                }
+                (to, from)
+            };
+            known.insert((from, to));
+            self.node_mut(ids[from]).children.push(ids[to]);
+            self.node_mut(ids[to]).parents.push(ids[from]);
+        }
+        let nodes = &self.nodes;
+        self.roots.retain(|id| nodes[id].parents.is_empty());
+        Ok(closing)
     }
 
     /// 循環のつながり `from` → `to` を親子に変え、上位と下位を入れ替える。
@@ -718,5 +788,58 @@ mod tests {
         assert_eq!(tree.roots(), [b, y]);
         assert_eq!(tree.parents(x), [b]);
         assert_eq!(tree.remove(a), None);
+    }
+
+    #[test]
+    fn まとめてつないでも_1_本ずつと同じになる() {
+        let mut seed = 3_u64;
+        let mut random = |end: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % end as u64) as usize
+        };
+        for round in 0..300 {
+            let mut one = Tree::new();
+            let ids: Vec<NodeId> = (0..12).map(|i| one.insert_root(i)).collect();
+            let mut links = |count: usize| -> Vec<(NodeId, NodeId)> {
+                let pairs = (0..count).map(|_| (ids[random(12)], ids[random(12)]));
+                pairs.collect()
+            };
+            // 前からあるつながりと循環
+            for (from, to) in links(8) {
+                one.connect(from, to).unwrap();
+            }
+            let mut all = one.unlinked(ids.iter().copied());
+            for &id in &ids {
+                for &child in one.children(id) {
+                    all.link(id, child).unwrap();
+                }
+            }
+            all.cycles = one.cycles.clone();
+            let on_cycle = [OnCycle::Skip, OnCycle::Reverse, OnCycle::Connect][round % 3];
+            let mut closing = Vec::new();
+            let links = links(20);
+            for &(from, to) in &links {
+                if one.link(from, to).is_err() {
+                    closing.push((from, to));
+                    match on_cycle {
+                        OnCycle::Skip => {}
+                        OnCycle::Reverse => {
+                            assert_eq!(one.link(to, from).is_err(), from == to);
+                        }
+                        OnCycle::Connect => {
+                            one.connect(from, to).unwrap();
+                        }
+                    }
+                }
+            }
+            assert_eq!(all.link_all(&links, on_cycle).unwrap(), closing);
+            assert_eq!(all.roots(), one.roots());
+            assert_eq!(all.cycle_links(), one.cycle_links());
+            for &id in &ids {
+                assert_eq!(all.children(id), one.children(id));
+            }
+        }
     }
 }
