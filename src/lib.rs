@@ -15,4 +15,4 @@ mod view;
 
 pub use layout::{Direction, EdgePath, Layout, LayoutOptions, Rect, Vec2, layout, layout_framed};
 pub use tree::{DropMode, LinkKind, NodeId, Placement, Tree, TreeError};
-pub use view::{EdgeLook, NodeSizing, NodeState, TreeEvent, TreeStyle, TreeView};
+pub use view::{EdgeFlow, EdgeLook, NodeSizing, NodeState, TreeEvent, TreeStyle, TreeView};

@@ -22,6 +22,8 @@ use crate::tree::{DropMode, NodeId, Placement, Tree};
 const DRAG_START: f32 = 4.;
 /// 動かしても、ツリーがこれだけは画面に残る
 const KEEP_VISIBLE: f32 = 48.;
+/// 親が図の後ろの側に来る線の付く位置を、真ん中からずらす量（ノードの幅や高さに対する割合）
+const AGAINST_SHIFT: f32 = 0.25;
 /// 画面でこれより小さい曲線は、直線で描く
 const SMOOTH: f32 = 12.;
 /// 見た目の同じ線を、1 度にまとめて描く数
@@ -70,6 +72,10 @@ impl Default for NodeSizing {
 pub struct TreeStyle {
     pub edge_color: Hsla,
     pub edge_width: Pixels,
+    /// 強調するノードから見て、親へのつながり・子へのつながり・その両方の、線と相手の囲みの色
+    pub parent_color: Hsla,
+    pub child_color: Hsla,
+    pub both_color: Hsla,
     /// 循環を閉じるつながりの、点線の色
     pub cycle_color: Hsla,
     /// 参考の線（[`TreeView::set_references`]）の色
@@ -93,6 +99,9 @@ impl Default for TreeStyle {
         Self {
             edge_color: rgb(0x80848e).into(),
             edge_width: px(1.5),
+            parent_color: rgb(0xff9f43).into(),
+            child_color: rgb(0x4cc9f0).into(),
+            both_color: rgb(0xc9a0ff).into(),
             cycle_color: rgb(0xed4245).into(),
             reference_color: rgba(0x00c2b84d).into(),
             reference_width: px(1.),
@@ -106,10 +115,32 @@ impl Default for TreeStyle {
     }
 }
 
+/// 線の表すつながりの向き。いくつものつながりを 1 本に束ねるときは、親子と逆のものも入る
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EdgeFlow {
+    /// 親から子へ
+    #[default]
+    Forward,
+    /// 子から親へのものだけ。子のほうを親として見せる
+    Backward,
+    Both,
+}
+
+/// 強調しているノードから見た、つながる相手
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relation {
+    Parent,
+    Child,
+    Both,
+}
+
 /// 線 1 本ごとの見た目。`None` のところは [`TreeStyle`] に従う
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EdgeLook {
+    /// ノードを強調している間は、親か子かの色（[`TreeStyle::parent_color`] など）が優先する
     pub color: Option<Hsla>,
+    /// 1 本に束ねた線が、どちら向きのつながりを表すか。`reversed` の中のものは使わない
+    pub flow: EdgeFlow,
     pub width: Option<Pixels>,
     /// 親子の線を破線にする（循環の線は、いつも点線）
     pub dashed: bool,
@@ -620,8 +651,75 @@ impl<T: 'static> TreeView<T> {
     }
 
     /// いまの線の形（ビューの中の位置）。両端は、動いている途中のノードにつける
+    /// `id` から見た、線（参照元, 参照先）の相手と、それが親か子か。`id` の線でなければ `None`
+    fn relative(&self, id: NodeId, from: NodeId, to: NodeId) -> Option<(NodeId, Relation)> {
+        let (is_from, is_to) = (self.within(from, id), self.within(to, id));
+        // 枠の中どうしの線は、親でも子でもない
+        if is_from == is_to {
+            return None;
+        }
+        let flow = self
+            .looks
+            .get(&(from, to))
+            .map_or(EdgeFlow::Forward, |look| look.flow);
+        let relation = match flow {
+            EdgeFlow::Both => Relation::Both,
+            EdgeFlow::Forward if is_to => Relation::Parent,
+            EdgeFlow::Backward if is_from => Relation::Parent,
+            _ => Relation::Child,
+        };
+        Some((if is_from { to } else { from }, relation))
+    }
+
+    /// `id` と親子や循環でつながる相手
+    fn relatives(&self, id: NodeId) -> HashMap<NodeId, Relation> {
+        let edges = self
+            .layout
+            .edges
+            .iter()
+            .map(|edge| (edge.parent, edge.child));
+        let mut relatives = HashMap::new();
+        for (from, to) in edges.chain(self.tree.cycle_links().iter().copied()) {
+            if let Some((other, relation)) = self.relative(id, from, to) {
+                let known = relatives.entry(other).or_insert(relation);
+                if *known != relation {
+                    *known = Relation::Both;
+                }
+            }
+        }
+        relatives
+    }
+
+    fn relation_color(&self, relation: Relation) -> Hsla {
+        match relation {
+            Relation::Parent => self.style.parent_color,
+            Relation::Child => self.style.child_color,
+            Relation::Both => self.style.both_color,
+        }
+    }
+
     fn edge_points(&self, edge: &EdgePath) -> Option<Vec<Vec2>> {
-        let offset = |id: NodeId| Some(self.motion.node(id)? - self.layout.nodes[&id].center());
+        // 親が図の後ろの側に来る線は、ふつうの線と付く位置を分ける
+        let flow = self
+            .looks
+            .get(&(edge.parent, edge.child))
+            .map_or(EdgeFlow::Forward, |look| look.flow);
+        let against = match flow {
+            EdgeFlow::Forward => edge.reversed,
+            EdgeFlow::Backward => !edge.reversed,
+            EdgeFlow::Both => false,
+        };
+        let direction = self.options.direction;
+        let offset = |id: NodeId| {
+            let rect = self.layout.nodes[&id];
+            let shift = if against {
+                direction.swap(rect.size).x * AGAINST_SHIFT
+            } else {
+                0.
+            };
+            let shift = direction.swap(Vec2::new(shift, 0.));
+            Some(self.motion.node(id)? - rect.center() + shift)
+        };
         let (parent, child) = (offset(edge.parent)?, offset(edge.child)?);
         let (first, last) = if edge.reversed {
             (child, parent)
@@ -1196,6 +1294,7 @@ impl<T: 'static> Element for TreeElement<T> {
             let strong = move |view: &TreeView<T>, a: NodeId, b: NodeId| {
                 emphasized.is_none_or(|id| view.within(a, id) || view.within(b, id))
             };
+            let relatives = emphasized.map(|id| view.relatives(id));
             let mut labels = Vec::new();
             paint_frames(view, window);
             // 強調する線を、ほかの線の上に描く
@@ -1204,6 +1303,7 @@ impl<T: 'static> Element for TreeElement<T> {
                 paint_edges(
                     view,
                     |a, b| strong(view, a, b) == pass,
+                    emphasized,
                     pass,
                     &mut labels,
                     window,
@@ -1231,8 +1331,11 @@ impl<T: 'static> Element for TreeElement<T> {
             for (_, zoom, card) in others {
                 window.with_rem_size(Some(rem * *zoom), |window| card.paint(window, cx));
             }
-            // ノードの裏に隠れると、別のノードから出た線に見えるので、上に重ねる
             let view = self.view.read(cx);
+            for (id, relation) in relatives.into_iter().flatten() {
+                paint_relative(view, id, relation, window);
+            }
+            // ノードの裏に隠れると、別のノードから出た線に見えるので、上に重ねる
             for &(from, to) in view.tree.cycle_links() {
                 let (look, strong) = (view.look(from, to), strong(view, from, to));
                 let middle = paint_cycle(view, from, to, &look, strong, window);
@@ -1321,6 +1424,23 @@ fn paint_frames<T>(view: &TreeView<T>, window: &mut Window) {
     }
 }
 
+/// 強調しているノードの相手を、親か子かの色で囲む
+fn paint_relative<T>(view: &TreeView<T>, id: NodeId, relation: Relation, window: &mut Window) {
+    let header = view.headers.iter().find(|(header, _)| *header == id);
+    let bounds = header.map(|(_, bounds)| *bounds);
+    let Some(bounds) = bounds.or_else(|| view.visible_bounds(id)) else {
+        return;
+    };
+    window.paint_quad(quad(
+        bounds.dilate(px(1.)),
+        px(6.).min(bounds.size.height / 4.),
+        transparent_black(),
+        px(2.),
+        view.relation_color(relation),
+        BorderStyle::Solid,
+    ));
+}
+
 /// 線の色・太さ・破線
 type Stroke = (Hsla, Pixels, bool);
 
@@ -1328,6 +1448,7 @@ type Stroke = (Hsla, Pixels, bool);
 fn paint_edges<T>(
     view: &TreeView<T>,
     pick: impl Fn(NodeId, NodeId) -> bool,
+    emphasized: Option<NodeId>,
     strong: bool,
     labels: &mut Vec<(Vec2, SharedString)>,
     window: &mut Window,
@@ -1347,8 +1468,13 @@ fn paint_edges<T>(
         if strong && let Some(label) = look.label {
             labels.push((label_position(&points), label));
         }
+        let relative = emphasized.and_then(|id| view.relative(id, edge.parent, edge.child));
+        let color = match relative {
+            Some((_, relation)) => Some(view.relation_color(relation)),
+            None => look.color,
+        };
         let key = (
-            look.color.unwrap_or(view.style.edge_color),
+            color.unwrap_or(view.style.edge_color),
             look.width.unwrap_or(view.style.edge_width),
             look.dashed,
         );
@@ -1981,5 +2107,54 @@ mod tests {
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
         assert_eq!(sample.children(a, cx), [sample.x, sample.y]);
         assert!(sample.events.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn つながる相手を_親と子に分ける(cx: &mut TestAppContext) {
+        let (sample, cx) = open(auto(), cx);
+        let (a, b, x, y, z) = (sample.a, sample.b, sample.x, sample.y, sample.z);
+        sample.view.update(cx, |view, cx| {
+            view.update_tree(|tree| tree.link(x, z).unwrap(), cx);
+            let look = |flow| EdgeLook {
+                flow,
+                ..EdgeLook::default()
+            };
+            let looks = [
+                ((b, z), look(EdgeFlow::Backward)),
+                ((a, y), look(EdgeFlow::Both)),
+            ];
+            view.set_edge_looks(looks.into(), cx);
+        });
+        cx.run_until_parked();
+        sample.view.read_with(cx, |view, _| {
+            use Relation::{Both, Child, Parent};
+            assert_eq!(view.relatives(x), [(a, Parent), (z, Child)].into());
+            // 束ねた線では、図の上の親子と逆のものを、逆に数える
+            assert_eq!(view.relatives(z), [(x, Parent), (b, Child)].into());
+            assert_eq!(view.relatives(a), [(x, Child), (y, Both)].into());
+
+            // 逆のものだけ、付く位置が真ん中からずれる
+            let shift = |parent, child| {
+                let edges = &view.layout.edges;
+                let edge = edges
+                    .iter()
+                    .find(|e| (e.parent, e.child) == (parent, child));
+                let points = view.edge_points(edge.unwrap()).unwrap();
+                points[0].x - view.motion.node(parent).unwrap().x
+            };
+            assert!(shift(a, x).abs() < 0.1);
+            assert!((shift(b, z) - 180. * AGAINST_SHIFT).abs() < 0.1);
+        });
+
+        // 枠の中どうしの線は、枠の親でも子でもない
+        sample.view.update(cx, |view, cx| {
+            view.set_frames([(x, y), (z, y)].into(), cx);
+        });
+        cx.run_until_parked();
+        sample.view.read_with(cx, |view, _| {
+            let relatives = view.relatives(y);
+            assert_eq!(relatives.len(), 2);
+            assert!(relatives.contains_key(&a) && relatives.contains_key(&b));
+        });
     }
 }
